@@ -1,5 +1,5 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');
-const {Providers,cleanModels}=require('../providers.cjs');
+const {Providers,cleanModels,parseModelCatalog}=require('../providers.cjs');
 
 const safeStorage={isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from('X'+s),decryptString:b=>b.toString().slice(1)};
 const setup=(extra={})=>{const store={state:{settings:{}},saves:0,save(){this.saves++;}};return{store,providers:new Providers({store,safeStorage,...extra})};};
@@ -29,6 +29,72 @@ test('only the active provider reaches the CLI, and its key changes with its set
   providers.save({id,name:'Relay',baseUrl:'https://relay.example.com',authType:'key',key:'other'});
   assert.notEqual(providers.options().key,options.key);assert.equal(providers.options().env.ANTHROPIC_API_KEY,'other');
   providers.remove(id);assert.equal(providers.options(),null);assert.equal(providers.activeId(),'');
+});
+
+test('model visibility persists per provider and can be restored independently of its model catalog',()=>{
+  const {store,providers}=setup();
+  const model='claude-sonnet-4-5[1m]';
+  const id=providers.save({name:'Relay',baseUrl:'https://relay.example.com',key:'tok',models:[model]});
+  providers.setModelVisibility({provider:'',model,visible:false});
+  providers.setActive(id);
+  assert.equal(store.state.settings.hiddenModels[id],undefined);
+  assert.throws(()=>providers.setModelVisibility({provider:'',model,visible:true}),/服务商已切换/);
+  assert.deepEqual(providers.setModelVisibility({provider:id,model,visible:false}),[model]);
+  assert.deepEqual(store.state.availableModels,[model]);
+  assert.deepEqual(providers.all[0].models,[model]);
+  const reloaded=new Providers({store:{state:JSON.parse(JSON.stringify(store.state)),save(){}},safeStorage});
+  assert.deepEqual(reloaded.settings.hiddenModels[id],[model]);
+  assert.deepEqual(reloaded.setModelVisibility({provider:id,model,visible:true}),[]);
+  reloaded.remove(id);
+  assert.deepEqual(reloaded.settings.hiddenModels[''],[model]);
+  assert.throws(()=>reloaded.setModelVisibility({provider:'',model:'bad model',visible:false}),/不合法/);
+});
+
+test('model visibility applies a batch once and keeps preferences for other models and providers',()=>{
+  const {store,providers}=setup();
+  const id=providers.save({name:'Relay',baseUrl:'https://relay.example.com',key:'tok'});
+  providers.setModelVisibility({provider:'',model:'other',visible:false});
+  providers.setActive(id);
+  providers.setModelVisibility({provider:id,model:'outside-search',visible:false});
+  const before=store.saves;
+  assert.deepEqual(providers.setModelVisibility({provider:id,models:['glm-5.4','claude-sonnet-4-5[1m]','glm-5.4'],visible:false}),
+    ['outside-search','glm-5.4','claude-sonnet-4-5[1m]']);
+  assert.equal(store.saves,before+1);
+  assert.throws(()=>providers.setModelVisibility({provider:id,models:['glm-5.4','bad model'],visible:true}),/不合法/);
+  assert.equal(store.saves,before+1);
+  assert.deepEqual(providers.setModelVisibility({provider:id,models:['glm-5.4','claude-sonnet-4-5[1m]'],visible:true}),['outside-search']);
+  assert.deepEqual(store.state.settings.hiddenModels[''],['other']);
+});
+
+test('1M context selection persists per provider, independently of model visibility',()=>{
+  const {store,providers}=setup(), model='gateway/glm';
+  const id=providers.save({name:'Relay',baseUrl:'https://relay.example.com',key:'tok',models:[model]});
+  assert.deepEqual(providers.setLongContext({provider:'',model,enabled:true}),[model]);
+  providers.setActive(id);
+  assert.equal(providers.modelForRun(model,id),model);
+  assert.throws(()=>providers.setLongContext({provider:'',model,enabled:false}),/服务商已切换/);
+  assert.throws(()=>providers.setLongContext({provider:id,model:model+'[1M]',enabled:true}),/无法设置/);
+  providers.setLongContext({provider:id,model,enabled:true});
+  providers.setModelVisibility({provider:id,model,visible:false});
+  const reloaded=new Providers({store:{state:JSON.parse(JSON.stringify(store.state)),save(){}},safeStorage});
+  assert.equal(reloaded.modelForRun(model,id),model+'[1m]');
+  assert.equal(reloaded.modelForRun(model+'[1M]',id),model+'[1M]');
+  assert.deepEqual(reloaded.setLongContext({provider:id,model,enabled:false}),[]);
+  assert.deepEqual(reloaded.settings.hiddenModels[id],[model]);
+  assert.equal(reloaded.modelForRun(model,id),model);
+  assert.equal(reloaded.modelForRun(model,''),model+'[1m]');
+});
+
+test('model catalog distinguishes input and context limits and leaves unreported limits unknown',()=>{
+  assert.deepEqual(parseModelCatalog({data:[
+    {id:'with-context',context_length:1000000,max_input_tokens:800000},
+    {id:'with-input',max_input_tokens:'262144'},
+    {id:'with-top-provider',context_window:'bad',top_provider:{context_length:131072}},
+    {id:'only-output',max_tokens:1234}, {id:'missing'}, {id:'with-context'}, {id:'invalid model',context_length:1000000}
+  ]}),{models:['with-context','with-input','with-top-provider','only-output','missing'],limits:{
+    'with-context':{tokens:1000000,kind:'context'},'with-input':{tokens:262144,kind:'input'},
+    'with-top-provider':{tokens:131072,kind:'context'}
+  }});
 });
 
 test('testing a provider reads its models with the right header',async()=>{

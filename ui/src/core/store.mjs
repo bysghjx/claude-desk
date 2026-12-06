@@ -2,6 +2,15 @@
 // reaching into each other; actions are the only code that changes selection.
 import { isActive } from './format.mjs';
 
+function reuseTools(current, previous) {
+  if (!current?.length || !previous?.length) return current;
+  const known = new Map(previous.map(tool => [tool.id, tool]));
+  return current.map(tool => {
+    const match = known.get(tool.id);
+    return tool.rev != null && match?.rev === tool.rev ? match : tool;
+  });
+}
+
 export function createStore() {
   const listeners = new Map();
   const store = {
@@ -44,8 +53,16 @@ export function createStore() {
       const previous = new Map((this.thread(incoming.id)?.turns || []).map(t => [t.id, t]));
       let complete = true;
       const turns = (incoming.turns || []).map(turn => {
-        if (!turn.same) return turn;
         const known = previous.get(turn.id);
+        if (!turn.same) {
+          if (!known) return turn;
+          if (turn.tools) turn.tools = reuseTools(turn.tools, known.tools);
+          if (turn.subagents?.length && known.subagents?.length) {
+            const agents = new Map(known.subagents.map(agent => [agent.id, agent]));
+            for (const agent of turn.subagents) if (agent.tools) agent.tools = reuseTools(agent.tools, agents.get(agent.id)?.tools);
+          }
+          return turn;
+        }
         if (known && known.rev === turn.rev) return known;
         complete = false; return known || { id: turn.id, rev: -1, user: '', answer: '', tools: [], status: 'done' };
       });

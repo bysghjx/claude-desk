@@ -82,12 +82,25 @@ function updateAgent(node, tool, ctx) {
   empty.hidden = !parts.empty; setHtml(empty, escape(parts.empty));
   final.hidden = !parts.final; setHtml(final.lastChild, markdown(parts.final));
 }
+function updateStepBody(node, html) {
+  const body = node.lastChild;
+  if (body.__html === html) return;
+  // Keep the position in open tool output while the running step updates its body.
+  const positions = [...body.querySelectorAll('pre')].map(pre => [pre.scrollTop, pre.scrollLeft]);
+  setHtml(body, html);
+  if (positions.length) [...body.querySelectorAll('pre')].forEach((pre, index) => {
+    if (positions[index]) [pre.scrollTop, pre.scrollLeft] = positions[index];
+  });
+}
 function updateItem(node, item, ctx) {
   if (item.type === 'tool' && isAgentStep(item.tool)) updateAgent(node, item.tool, ctx);
   else if (item.type === 'tool') {
-    const parts = stepParts(item.tool, { escape, cwd: ctx.cwd });
+    if (node.tool === item.tool) return;
+    node.tool = item.tool;
+    const parts = stepParts(item.tool, { escape, cwd: ctx.cwd, includeBody:node.open });
     if (node.className !== parts.className) node.className = parts.className;
-    setHtml(node.firstChild, parts.summary); setHtml(node.lastChild, parts.body);
+    setHtml(node.firstChild, parts.summary);
+    if (node.open) updateStepBody(node, parts.body);
   } else if (item.type === 'thinking') setHtml(node.lastChild, escape(item.text));
   else setHtml(node, markdown(item.text));
 }
@@ -98,7 +111,14 @@ function createItem(item, ctx) {
     const prompt = element('details', 'agent-step-prompt'); prompt.append(element('summary', '', '任务说明'), element('div', 'agent-step-prompt-text'));
     const final = element('div', 'agent-step-final'); final.append(element('div', 'agent-step-final-label', '结论'), element('div', 'markdown'));
     node.lastChild.append(element('div'), prompt, element('div', 'agent-steps'), element('p', 'step-empty'), final);
-  } else if (item.type === 'tool') { node = element('details'); node.append(element('summary'), element('div', 'step-body')); }
+  } else if (item.type === 'tool') {
+    node = element('details');
+    node.append(element('summary'), element('div', 'step-body'));
+    const {cwd} = ctx;
+    node.addEventListener('toggle', () => {
+      if (node.open) updateStepBody(node, stepParts(node.tool, {escape,cwd}).body);
+    });
+  }
   else if (item.type === 'thinking') { node = element('details', 'work-thinking'); node.append(element('summary', '', '思考'), element('div', 'work-thinking-text')); }
   // What Claude wrote between steps, as the server summarized it (the CLI sends it as thinking).
   else if (item.type === 'narration') { node = element('div', 'work-note work-narration markdown'); node.title = 'Claude 在步骤之间的说明（服务端摘要）'; }

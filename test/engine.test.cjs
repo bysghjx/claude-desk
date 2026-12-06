@@ -13,6 +13,58 @@ function fakeSdk(){let count=0;const messages=[];const outputs=new InputQueue();
 }
 async function complete(sdk,text='OK'){sdk.outputs.push({type:'assistant',uuid:String(Math.random()),message:{content:[{type:'text',text}]}});sdk.outputs.push({type:'result',subtype:'success',is_error:false,result:text,usage:{output_tokens:2},total_cost_usd:0.001});await tick();}
 
+test('CLI failures keep the error, sanitized stderr and the settings used for that turn',async()=>{
+  const sdk=fakeSdk(), {engine,t,dir,store}=setup(sdk.query), traces=[];
+  const secret='PRIVATE_ENGINE_SECRET';
+  engine.providerOptions=()=>({env:{ANTHROPIC_AUTH_TOKEN:secret},diagnosticProvider:{name:'测试服务商',format:'openai'}});
+  engine.on('trace',(event,data)=>traces.push({event,...data}));
+  try{
+    await engine.send(t.id,'私人正文',{model:'glm-test',effort:'max',mode:'plan'});
+    await tick();
+    sdk.outputs.push({type:'system',subtype:'init',permissionMode:'plan',claude_code_version:'2.1.312',skills:['example'],
+      plugins:[{name:'example',path:'PRIVATE_PATH',version:'1.0'}],mcp_servers:[{name:'desk',status:'connected'}]});
+    sdk.contexts[0].stderr(`SyntaxError: invalid response from ${secret}\n at decode (cli.js:10:2)`);
+    sdk.outputs.push({type:'result',subtype:'error_during_execution',is_error:true,errors:[`Cannot decode model output API_KEY=${secret}`]});
+    await tick();
+    const turn=t.turns[0];
+    assert.equal(turn.status,'error');
+    assert.match(turn.error,/Cannot decode model output/);
+    assert.match(traces.find(item=>item.event==='cli_failure').stderr,/at decode \(cli\.js:10:2\)/);
+    assert.deepEqual(turn.reportSettings.provider,{name:'测试服务商',format:'openai'});
+    assert.deepEqual(turn.reportSettings.loadedSkills,['example']);
+    assert.deepEqual(turn.reportSettings.mcp,[{name:'desk',status:'connected'}]);
+    assert.equal(turn.reportSettings.permissionMode,'plan');
+    assert.equal(turn.reportSettings.effort,'max');
+    assert.doesNotMatch(JSON.stringify({traces,error:turn.error,settings:turn.reportSettings}),/PRIVATE_/);
+    assert.equal(new JsonStore(store.file).state.threads[0].turns[0].error,turn.error);
+  }finally{await engine.shutdown();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('changing a model’s 1M preference applies on the next send without changing its saved ID',async()=>{
+  const sessions=[];const {engine,t,dir}=setup(args=>{
+    const sdk=fakeSdk();sessions.push(sdk);return sdk.query(args);
+  });
+  let longContext=false;
+  engine.modelForRun=model=>longContext?model+'[1m]':model;
+  try{
+    const model='gateway/glm';
+    await engine.send(t.id,'first',{model}); await complete(sessions[0]);
+    longContext=true;
+    await engine.send(t.id,'second',{model}); await tick();
+    const sdk=sessions[1];
+    assert.equal(sdk.contexts[0].model,model+'[1m]');
+    assert.equal(t.model,model);
+    sdk.outputs.push({type:'stream_event',event:{type:'message_start',message:{id:'response',model:'gateway/glm',usage:{input_tokens:510}}}});
+    sdk.outputs.push({type:'result',subtype:'success',result:'Done',modelUsage:{'gateway/glm':{contextWindow:1000000}}});
+    await tick();
+    assert.equal(t.contextUsage.contextWindow,1000000);
+    assert.equal(t.contextUsage.model,model+'[1m]');
+    longContext=false;
+    await engine.send(t.id,'third',{model}); await tick();
+    assert.equal(sessions[2].contexts[0].model,model);
+  }finally{await engine.shutdown();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('textual tool calls abort a split stream, preserve the queue and stay out of restored history',async()=>{
   const sessions=[];const {engine,t,store}=setup(args=>{const sdk=fakeSdk();sessions.push(sdk);return sdk.query(args);});
   try{
@@ -294,6 +346,11 @@ test('snapshots reuse settled turns and give live turns a new revision on every 
   const a=engine.threadSnapshot(t),b=engine.threadSnapshot(t);
   assert.equal(a.turns[0],b.turns[0]);assert.equal(a.turns[0].rev,b.turns[0].rev);
   assert.notEqual(a.turns[1].rev,b.turns[1].rev);
+  const step={id:'live-step',status:'running',output:'before'};
+  const stepA=engine.toolSnapshot(step);
+  assert.equal(engine.toolSnapshot(step),stepA);
+  step.output='after!';
+  assert.notEqual(engine.toolSnapshot(step).rev,stepA.rev);
   a.turns[1].answer='mutated copy';assert.notEqual(t.turns[1].answer,'mutated copy');
   await engine.deleteTurn(t.id,t.turns[0].id).catch(()=>{});
   await complete(sdk,'two');const done=engine.threadSnapshot(t);assert.equal(done.turns.at(-1).status,'done');
@@ -523,6 +580,31 @@ test('a pre-started CLI takes the next message when its settings match and is cl
   await engine.send(other.id,'x',{model:'claude-opus-5-5'});await tick();
   assert.equal(closed.length,1,'a spare started with another model is closed');assert.equal(engine.runs.get(other.id).warm,false);
   await engine.shutdown();
+});
+test('a changed system proxy discards a stale warm or idle CLI before sending', async () => {
+  const sessions = [];
+  const {engine,t} = setup(args => {
+    const sdk = fakeSdk(); sessions.push(sdk);
+    return sdk.query(args);
+  });
+  engine.env = {};
+  let proxy = 'http://127.0.0.1:7890';
+  engine.providerOptions = async () => proxy ? { key: proxy, env: { HTTPS_PROXY: proxy } } : null;
+  const closed = [];
+  engine.startup = async ({options}) => ({ query: () => assert.fail('stale warm CLI used'), close: () => closed.push(options.env.HTTPS_PROXY) });
+  try {
+    assert.equal(await engine.prewarm(t.id), true);
+    proxy = 'http://127.0.0.1:7891';
+    await engine.send(t.id, 'first'); await tick();
+    assert.deepEqual(closed, ['http://127.0.0.1:7890']);
+    assert.equal(sessions[0].contexts[0].env.HTTPS_PROXY, proxy);
+    await complete(sessions[0]);
+    proxy = '';
+    await engine.send(t.id, 'second'); await tick();
+    assert.equal(sessions.length, 2);
+    assert.equal(sessions[1].contexts[0].env.HTTPS_PROXY, undefined);
+    assert.match(sessions[1].messages[0].message.content, /previous_conversation/);
+  } finally { await engine.shutdown(); }
 });
 test('context details come from the live CLI and fill in the window; compaction is reported in the turn',async()=>{
   const sdk=fakeSdk();const{engine,t}=setup(sdk.query);
@@ -770,6 +852,40 @@ test('API retries show their reason in the status until the model answers',async
     assert.equal(t.status,'generating');
   }finally{await engine.shutdown();}
 });
+test('API retries replace incomplete output and preserve completed tool steps',async()=>{
+  const sdk=fakeSdk();const {engine,t}=setup(sdk.query);
+  const stream=event=>sdk.outputs.push({type:'stream_event',event});
+  const start=id=>stream({type:'message_start',message:{id}});
+  const text=value=>{
+    stream({type:'content_block_start',index:0,content_block:{type:'text'}});
+    stream({type:'content_block_delta',index:0,delta:{type:'text_delta',text:value}});
+  };
+  try{
+    await engine.send(t.id,'go');await tick();
+    start('m1');text('Before the tool.');
+    stream({type:'message_delta',delta:{stop_reason:'tool_use'}});
+    stream({type:'message_stop'});
+    sdk.outputs.push({type:'assistant',uuid:'a1',message:{content:[{type:'text',text:'Before the tool.'},{type:'tool_use',id:'read',name:'Read',input:{file_path:'note.txt'}}]}});
+    sdk.outputs.push({type:'user',message:{content:[{type:'tool_result',tool_use_id:'read',content:'ok'}]}});
+    start('m2');text('ATTEMPT-ONE');
+    stream({type:'content_block_start',index:1,content_block:{type:'thinking'}});
+    stream({type:'content_block_delta',index:1,delta:{type:'thinking_delta',thinking:'stale thoughts'}});
+    sdk.outputs.push({type:'system',subtype:'api_retry',attempt:1});
+    await tick();
+    assert.match(t.turns[0].answer,/ATTEMPT-ONE/);
+    sdk.outputs.push({type:'system',subtype:'init',session_id:'cli-id'});
+    start('m3');text('ALSO-INCOMPLETE');
+    sdk.outputs.push({type:'system',subtype:'api_retry',attempt:2});
+    start('m4');text('ATTEMPT-TWO');
+    await complete(sdk,'ATTEMPT-TWO');
+    const turn=t.turns[0];
+    assert.equal(turn.answer,'Before the tool.\n\nATTEMPT-TWO');
+    assert.equal(turn.thinking,'');
+    assert.deepEqual(turn.items,[{type:'text',text:'Before the tool.'},{type:'tool',id:'read'},{type:'text',text:'ATTEMPT-TWO'}]);
+    assert.equal(turn.tools[0].status,'done');
+    assert.equal(turn.requests,4);
+  }finally{await engine.shutdown();}
+});
 test('context meter: the compact reserve, requests per turn, and <synthetic> error messages',async()=>{
   const sdk=fakeSdk();const {engine,t}=setup(sdk.query);
   try{
@@ -782,6 +898,51 @@ test('context meter: the compact reserve, requests per turn, and <synthetic> err
     assert.equal(t.contextUsage.usedTokens,900);assert.equal(t.contextUsage.reservedTokens,33000);assert.equal(t.turns[0].requests,2);
     sdk.outputs.push({type:'assistant',uuid:'synthetic',message:{model:'<synthetic>',content:[{type:'text',text:'API Error: 429'}],usage:{input_tokens:0,output_tokens:0,cache_read_input_tokens:0,cache_creation_input_tokens:0}}});await tick();
     assert.equal(t.contextUsage.usedTokens,900);assert.equal(t.contextUsage.model,t.model);assert.notEqual(engine.runs.get(t.id).contextModel,'<synthetic>');
+  }finally{await engine.shutdown();}
+});
+test('context meter matches 1M model IDs and ignores unrelated fallback windows',async()=>{
+  const haiku={'claude-haiku-4-5':{contextWindow:200000}};
+  const sonnet={'claude-sonnet-4-5':{contextWindow:1000000}};
+  for(const [model,modelUsage,expected] of [
+    ['claude-sonnet-4-5[1m]',{...haiku,...sonnet},1000000],
+    ['gateway/claude-sonnet-4-5-20250929[1M]',{...haiku,...sonnet},1000000],
+    ['claude-sonnet-4-5[1m]',haiku,null],
+    ['claude-haiku-4-5[1m]',{...haiku,...sonnet},200000],
+    ['claude-sonnet-4-5[1m]',{...haiku,'claude-sonnet-4-5-20250929':{contextWindow:200000},'claude-sonnet-4-5-20250929[1m]':{contextWindow:1000000}},1000000]
+  ]){
+    const sdk=fakeSdk();const {engine,t}=setup(sdk.query);
+    try{
+      await engine.send(t.id,'hi',{model});
+      sdk.outputs.push({type:'stream_event',event:{type:'message_start',message:{model,usage:{input_tokens:5000}}}});
+      sdk.outputs.push({type:'result',subtype:'success',result:'OK',modelUsage});
+      await tick();
+      assert.equal(t.contextUsage.contextWindow,expected,model);
+      assert.equal(t.contextUsage.model,model);
+    }finally{await engine.shutdown();}
+  }
+});
+test('a late CLI summary fills the window without replacing newer 1M stream usage',async()=>{
+  const sdk=fakeSdk();const {engine,t}=setup(sdk.query);
+  const model='claude-sonnet-4-5[1m]', canonical='claude-sonnet-4-5-20250929';
+  const stream=event=>sdk.outputs.push({type:'stream_event',event});
+  try{
+    await engine.send(t.id,'hi',{model});await tick();
+    let report;
+    engine.runs.get(t.id).query.getContextUsage=()=>new Promise(resolve=>{report=resolve;});
+    stream({type:'message_start',message:{id:'ctx',model,usage:{input_tokens:3100}}});
+    await tick();
+    stream({type:'message_delta',usage:{output_tokens:80}});
+    sdk.outputs.push({type:'assistant',uuid:'ctx-text',message:{id:'ctx',model:canonical,usage:{input_tokens:3100,output_tokens:5},content:[{type:'text',text:'Hi'}]}});
+    await tick();
+    report({model,totalTokens:3100,rawMaxTokens:200000,maxTokens:167000,categories:[]});
+    await tick();
+    assert.equal(t.contextUsage.usedTokens,3180);
+    assert.equal(t.contextUsage.model,model);
+    assert.equal(t.contextUsage.contextWindow,200000);
+    sdk.outputs.push({type:'result',subtype:'success',result:'Hi',modelUsage:{[model]:{contextWindow:1000000}}});
+    await tick();
+    assert.equal(t.contextUsage.contextWindow,200000);
+    assert.equal(t.contextUsage.modelContextWindow,1000000);
   }finally{await engine.shutdown();}
 });
 test('background commands are listed while they run, after the turn ends, and cleared with the CLI',async()=>{

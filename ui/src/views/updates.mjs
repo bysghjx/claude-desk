@@ -24,8 +24,10 @@ export function createUpdates({ store, api, toast, confirm }) {
   function renderCard() {
     setHtml($('#update-card'), updateCardHtml(scan, { scanning: Boolean(scanning), installing }));
     $('#auto-update-toggle').checked = auto();
-    $('#install-update').disabled = saving || Boolean(installing);
-    for (const id of ['#update-proxy', '#update-mirror', '#update-prerelease-toggle', '#save-update-settings']) $(id).disabled = saving || Boolean(installing);
+    const disabled = Boolean(store.state.testBuild) || saving || Boolean(installing);
+    $('#install-update').disabled = disabled;
+    $('#auto-update-toggle').disabled = Boolean(store.state.testBuild);
+    for (const id of ['#update-proxy', '#update-mirror', '#update-prerelease-toggle', '#save-update-settings']) $(id).disabled = disabled;
   }
   function renderNotice() {
     const box = $('#update-notice');

@@ -67,6 +67,19 @@ test('thread updates reuse unchanged turns and fetch the full thread when a reus
   await r.actions.apply({id:'b',turns:[{id:'x',rev:5,same:true}]});
   assert.equal(r.calls.at(-1).name,'thread:get');assert.equal(r.store.thread('b').turns[0].user,'full');
 });
+test('streamed turns reuse unchanged tool rows while replacing updated output',async()=>{
+  const {createStore}=await modules();
+  const store=createStore();
+  const first={id:'a',rev:1,output:'one'}, second={id:'b',rev:2,output:'two'};
+  const message=(rev,last)=>({id:'thread',turns:[{id:'turn',rev,tools:[{...first},{...last}]}]});
+  store.mergeThread(message(3,second));
+  const original=store.thread('thread').turns[0].tools;
+  store.mergeThread(message(5,{...second,rev:4,output:'new'}));
+  const updated=store.thread('thread').turns[0].tools;
+  assert.equal(updated[0],original[0]);
+  assert.notEqual(updated[1],original[1]);
+  assert.equal(updated[1].output,'new');
+});
 test('home shows active sub-agents across conversations with visible progress outside collapsed details',async()=>{
   const {createStore}=await modules();const {collectAgents,agentCardsHtml}=await import('../ui/src/views/inspector.mjs');
   const store=createStore();store.load({projects:[],threads:[{id:'owner',title:'Owner conversation',turns:[{subagents:[
@@ -92,6 +105,25 @@ test('provider-specific model IDs come before the plain claude-… names',async(
   assert.deepEqual(orderModels(['claude-opus-5-5','ocx-openai-gpt-5','ocx-claude-claude--claude-opus-5-5','claude-sonnet-5-5','ocx-claude-claude--claude-haiku-5-5']),
     {own:['ocx-claude-claude--claude-opus-5-5','ocx-claude-claude--claude-haiku-5-5','ocx-openai-gpt-5'],plain:['claude-opus-5-5','claude-sonnet-5-5']});
   assert.deepEqual(orderModels(['claude-opus-5-5']),{own:[],plain:['claude-opus-5-5']});
+});
+test('1M model names show their context variant beside the matching base model',async()=>{
+  const {modelName,orderModels}=await import('../ui/src/views/composer.mjs');
+  const model='claude-sonnet-4-5', variant='claude-sonnet-4-5-20250929[1m]';
+  assert.equal(modelName(model),'Claude Sonnet 4.5');
+  assert.equal(modelName(model+'[1M]'),'Claude Sonnet 4.5 · 1M 上下文');
+  assert.equal(modelName(variant),'Claude Sonnet 4.5 · 1M 上下文');
+  assert.deepEqual(orderModels([model,'glm-5.4','claude-opus-4-5',variant]),
+    {own:['glm-5.4'],plain:[model,variant,'claude-opus-4-5']});
+});
+test('the context ring distinguishes small positive usage, zero and missing statistics',async()=>{
+  const {contextMeter}=await import('../ui/src/lib/metrics.mjs');
+  const small=contextMeter({usedTokens:3180,contextWindow:1000000});
+  assert.equal(small.label,'<1%');
+  assert.equal(small.detail,'0.32%');
+  assert.ok(Math.abs(small.fill-0.318)<1e-8);
+  assert.equal(contextMeter({usedTokens:0,contextWindow:1000000}).label,'0%');
+  assert.equal(contextMeter({usedTokens:3180}).label,'—');
+  assert.equal(contextMeter({usedTokens:1050000,contextWindow:1000000}).fill,100);
 });
 test('all six permission modes share their menu icon with the toolbar',async()=>{
   const {modes,modeListHtml}=await import('../ui/src/views/composer.mjs');

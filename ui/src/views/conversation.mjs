@@ -26,6 +26,8 @@ function welcomeHtml(store) {
 export function createConversation({ store, actions, api, composer, toast, dock }) {
   const box = $('#messages'), views = new Map(), jump = $('#jump-latest'), liveFloat = $('#live-float');
   let shownThread = undefined;
+  let lastWheelTrace = -Infinity;
+  const trace = (event, data) => api('bug-report:trace:renderer', event, data).catch(() => {});
   // Long conversations show their latest turns first; earlier ones load from the top
   // (button, or scrolling up to it) a window at a time.
   const WINDOW = 30;
@@ -34,9 +36,10 @@ export function createConversation({ store, actions, api, composer, toast, dock 
   older.type = 'button'; older.className = 'older-turns';
   function showOlder() {
     const thread = store.current(); if (!thread || thread.turns.length <= shownCount) return;
-    const before = box.scrollHeight;
-    shownCount += WINDOW; render();
-    box.scrollTop += box.scrollHeight - before;
+    const anchor = older.nextElementSibling, top = anchor?.getBoundingClientRect().top;
+    shownCount += WINDOW;
+    render();
+    if (Number.isFinite(top)) box.scrollTop += anchor.getBoundingClientRect().top - top;
   }
   older.addEventListener('click', showOlder);
 
@@ -71,7 +74,34 @@ export function createConversation({ store, actions, api, composer, toast, dock 
   // Reading at the latest message stays there when the list changes size: a split view opening
   // narrows it and the text grows taller, the input box grows, the window is resized.
   let atLatest = true;
-  box.addEventListener('scroll', () => { atLatest = fromBottom() < 110; updateJump(); updateLiveFloat(); if (box.scrollTop < 80 && older.isConnected) showOlder(); }, { passive: true });
+  box.addEventListener('scroll', () => { atLatest = fromBottom() <= 2; updateJump(); updateLiveFloat(); if (box.scrollTop < 80 && older.isConnected) showOlder(); }, { passive: true });
+  box.addEventListener('wheel', event => {
+    if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+    if (event.deltaY < 0) atLatest = false;
+    const inner = event.target.closest('.step-body pre, .agent-step-prompt-text');
+    const now = performance.now();
+    if (now - lastWheelTrace > 500 && event.target.closest('.work-group')) {
+      lastWheelTrace = now;
+      const threadId = store.selected, scrollBefore = Math.round(box.scrollTop);
+      const direction = event.deltaY < 0 ? 'up' : 'down', delta = Math.round(Math.abs(event.deltaY));
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (store.selected === threadId) trace('wheel_scroll',{
+          threadId,direction,delta,nested:Boolean(inner),scrollBefore,scrollAfter:Math.round(box.scrollTop),
+          scrollMax:box.scrollHeight-box.clientHeight,durationMs:Math.round(performance.now()-now)
+        });
+      }));
+    }
+    if (!event.cancelable || !inner) return;
+    const end = inner.scrollHeight - inner.clientHeight;
+    if (end <= 0) return;
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? inner.clientHeight : 1);
+    const next = Math.max(0, Math.min(end, inner.scrollTop + delta));
+    const remaining = delta - (next - inner.scrollTop);
+    if (Math.abs(remaining) < 1) return;
+    event.preventDefault();
+    inner.scrollTop = next;
+    box.scrollTop += remaining;
+  }, {passive:false});
   new ResizeObserver(() => { if (atLatest && fromBottom() > 1) box.scrollTop = box.scrollHeight; }).observe(box);
   jump.addEventListener('click', toLatest);
 
@@ -103,12 +133,13 @@ export function createConversation({ store, actions, api, composer, toast, dock 
   });
 
   function render() {
+    const renderStarted = performance.now();
     const thread = store.current(), home = !thread?.turns.length;
     $('.workspace').classList.toggle('home-view', home);
     if (home) { if (shownThread !== 'home') animateIn(box, 'is-switching'); views.clear(); shownThread = 'home'; setHtml(box, welcomeHtml(store)); updateJump(); return; }
     const switched = shownThread !== thread.id;
-    if (switched) { box.__html = null; box.textContent = ''; views.clear(); shownThread = thread.id; shownCount = WINDOW; animateIn(box, 'is-switching'); }
-    const nearBottom = fromBottom() < 110, height = box.scrollHeight;
+    if (switched) { box.__html = null; box.textContent = ''; views.clear(); shownThread = thread.id; shownCount = WINDOW; atLatest = true; animateIn(box, 'is-switching'); }
+    const follow = atLatest && fromBottom() <= 2, height = box.scrollHeight;
     const hidden = Math.max(0, thread.turns.length - shownCount), turns = hidden ? thread.turns.slice(hidden) : thread.turns;
     const ids = new Set(turns.map(t => t.id)), context = { cwd: thread.cwd, threadActive: isActive(thread) };
     for (const [id, view] of views) if (!ids.has(id)) { view.root.remove(); views.delete(id); }
@@ -123,8 +154,10 @@ export function createConversation({ store, actions, api, composer, toast, dock 
       if (view.root.previousSibling !== previous || view.root.parentNode !== box) previous ? previous.after(view.root) : box.prepend(view.root);
       previous = view.root;
     }
-    if (switched || nearBottom) box.scrollTop = box.scrollHeight;
+    if (switched || follow) box.scrollTop = box.scrollHeight;
     updateJump(!switched && box.scrollHeight > height); updateLiveFloat();
+    const durationMs = Math.round(performance.now()-renderStarted);
+    if (durationMs >= 50) trace('slow_turn_render',{threadId:thread.id,durationMs,tools:turns.at(-1)?.tools?.length??0});
   }
 
   // Live "正在处理 · 1m 2s" labels advance once a second without re-rendering turns.

@@ -9,6 +9,7 @@ const folders = scan => scan.dirs.map(d => `「${d.label}」`).join('、');
 export function updateCardHtml(scan, { scanning = false, installing = '' } = {}) {
   const card = (dot, title, detail, actions = '') => `<span class="connection-dot${dot}" aria-hidden="true"></span><div class="update-card-text"><strong>${escape(title)}</strong><span>${escape(detail)}</span></div>${actions ? `<div class="update-card-actions">${actions}</div>` : ''}`;
   const button = (action, label, secondary = true) => `<button type="button" data-update-action="${action}" class="${secondary ? 'secondary' : 'primary'}">${label}</button>`;
+  if (scan?.testBuild) return card(' idle', '测试版已停用更新', '会话和设置保存在本测试包目录。');
   if (installing) return card('', installing, '完成后 Claude Desk 会自动重新打开。');
   if (!scan) return card(' idle', scanning ? '正在查找更新包…' : '还没有检查更新包', '');
   const update = scan.ready[0];

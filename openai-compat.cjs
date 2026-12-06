@@ -2,6 +2,7 @@
 // 127.0.0.1; this proxy translates requests to OpenAI /chat/completions or /responses and back.
 const http=require('node:http');
 const {randomBytes,randomUUID}=require('node:crypto');
+const {redactDiagnostic}=require('./diagnostic-redact.cjs');
 const LIMIT=64*1024*1024;
 const REASONING_MODEL=/^(o\d|gpt-5)/i;
 const frame=value=>`event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`;
@@ -184,6 +185,7 @@ class StreamAdapter{
     this.started=false;this.finished=false;this.failed=false;
     this.blockIndex=-1;this.current=null;this.toolBlocks=new Map();this.nextImplicitTool=0;
     this.hasToolUse=false;this.finishReason=null;this.usage={input_tokens:0,output_tokens:0};
+    this.terminal='eof';this.sawDone=false;this.lastUsage=false;
   }
   ensureStart(model){
     if(this.started)return'';
@@ -202,15 +204,19 @@ class StreamAdapter{
   }
   fail(error){
     if(this.finished)return'';
+    this.failure=error.message;
     this.failed=true;this.finished=true;
     return frame({type:'error',error});
   }
   handleEvent(data){
+    if(data==='[DONE]')this.sawDone=true;
     if(this.finished)return'';
-    if(data==='[DONE]')return this.finish();
+    if(data==='[DONE]'){this.terminal='done';return this.finish(true);}
     let chunk;
-    try{chunk=JSON.parse(data);}catch{return this.fail({type:'api_error',message:'OpenAI 兼容模式：上游流返回了无法解析的数据'});}
+    try{chunk=JSON.parse(data);}catch{this.terminal='invalid_frame';return this.fail({type:'api_error',message:'OpenAI 兼容模式：上游流返回了无法解析的数据'});}
+    this.lastUsage=Boolean(chunk?.usage);
     if(chunk?.error){
+      this.terminal='upstream_error';
       const err=mapError(chunk.error.status||chunk.status||500,{error:chunk.error}).error;
       return this.fail(err);
     }
@@ -247,9 +253,9 @@ class StreamAdapter{
     }
     return out;
   }
-  finish(){
+  finish(done=false){
     if(this.finished)return'';
-    if(!this.finishReason)return this.fail({type:'api_error',message:'OpenAI 兼容模式：上游流在完成前意外断开'});
+    if(!this.finishReason&&!done)return this.fail({type:'api_error',message:'OpenAI 兼容模式：上游流在完成前意外断开'});
     this.finished=true;
     let out=this.ensureStart(this.model);
     out+=this.closeBlock();
@@ -401,6 +407,7 @@ class ResponsesStreamAdapter{
     this.toolById=new Map();this.toolByOutput=new Map();
     this.textDeltas=new Set();
     this.hasToolUse=false;this.sawRefusal=false;this.usage={input_tokens:0,output_tokens:0};
+    this.terminal='eof';this.sawDone=false;this.lastUsage=false;
   }
   ensureStart(model){
     if(this.started)return'';
@@ -419,6 +426,7 @@ class ResponsesStreamAdapter{
   }
   fail(error){
     if(this.finished)return'';
+    this.failure=error.message;
     this.failed=true;this.finished=true;
     return frame({type:'error',error});
   }
@@ -451,16 +459,20 @@ class ResponsesStreamAdapter{
     return out;
   }
   handleEvent(data){
+    if(data==='[DONE]')this.sawDone=true;
     if(this.finished)return'';
     if(data==='[DONE]')return'';
     let e;
-    try{e=JSON.parse(data);}catch{return this.fail({type:'api_error',message:'OpenAI 兼容模式：上游流返回了无法解析的数据'});}
+    try{e=JSON.parse(data);}catch{this.terminal='invalid_frame';return this.fail({type:'api_error',message:'OpenAI 兼容模式：上游流返回了无法解析的数据'});}
+    this.lastUsage=Boolean(e?.response?.usage);
     const type=e?.type;
     if(type==='error'||e?.error){
+      this.terminal='upstream_error';
       const errObj=e.error||e;
       return this.fail(mapError(errObj.status||e.status||500,{error:errObj}).error);
     }
     if(type==='response.failed'){
+      this.terminal='response_failed';
       const errObj=e.response?.error||{message:'响应生成失败'};
       return this.fail(mapError(errObj.status||500,{error:errObj}).error);
     }
@@ -513,8 +525,10 @@ class ResponsesStreamAdapter{
       }
       if(this.current?.type==='tool_use'&&this.blockIndex===entry.blockIndex)out+=this.closeBlock();
     }else if(type==='response.completed'){
+      this.terminal='response_completed';
       out+=this.complete(e.response||{status:'completed'});
     }else if(type==='response.incomplete'){
+      this.terminal='response_incomplete';
       out+=this.complete({status:'incomplete',...(e.response||{})});
     }
     return out;
@@ -562,7 +576,7 @@ function toAnthropicModels(json){
   return{data:list,has_more:false,first_id:list[0]?.id||null,last_id:list.at(-1)?.id||null};
 }
 class OpenAICompatProxy{
-  constructor({fetch=globalThis.fetch}={}){this.fetch=fetch;this.routes=new Map();this.connections=new Set();}
+  constructor({fetch=globalThis.fetch,trace}={}){this.fetch=fetch;this.trace=trace;this.routes=new Map();this.connections=new Set();}
   async start(){
     if(this.server?.listening)return;
     if(this.starting)return this.starting;
@@ -571,18 +585,22 @@ class OpenAICompatProxy{
     this.starting=new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(0,'127.0.0.1',()=>{this.server.removeListener('error',reject);this.server.unref();resolve();});});
     try{await this.starting;}finally{this.starting=null;}
   }
-  urlFor(baseUrl,key,format='openai'){
+  urlFor(baseUrl,key,format='openai',threadId=''){
     if(!this.server?.listening)throw Error('OpenAI 兼容服务尚未就绪');
-    let route=this.routes.get(key);
-    if(!route){route={token:randomBytes(24).toString('hex'),baseUrl:baseUrl.replace(/\/+$/,''),mode:format==='openai-responses'?'responses':'chat'};this.routes.set(key,route);}
+    const routeKey=JSON.stringify([key,threadId]);
+    let route=this.routes.get(routeKey);
+    if(!route){route={token:randomBytes(24).toString('hex'),baseUrl:baseUrl.replace(/\/+$/,''),mode:format==='openai-responses'?'responses':'chat',threadId};this.routes.set(routeKey,route);}
     return`http://127.0.0.1:${this.server.address().port}/${route.token}`;
   }
+  releaseThread(threadId){for(const [key,route] of this.routes)if(route.threadId===threadId)this.routes.delete(key);}
   async handle(req,res){
     const match=req.url.match(/^\/([a-f0-9]{48})(\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?[^\s]*)?)$/);
     const route=match&&[...this.routes.values()].find(r=>r.token===match[1]);
     if(!route||req.headers.origin||!['GET','POST'].includes(req.method)){res.writeHead(404).end();return;}
+    const trace=(event,fields)=>this.trace?.(event,{threadId:route.threadId,protocol:route.mode,...fields});
+    const redact=text=>redactDiagnostic(text,{secrets:[route.token,req.headers.authorization,req.headers.authorization?.replace(/^\S+\s+/,''),req.headers['x-api-key']]});
     const controller=new AbortController();const cancel=()=>{if(!res.writableFinished)controller.abort();};res.on('close',cancel);
-    let ping;
+    let ping,adapter,bytes=0,request;
     try{
       const pathname=match[2].split('?')[0];
       if(pathname==='/v1/messages/count_tokens'&&req.method==='POST'){
@@ -599,35 +617,55 @@ class OpenAICompatProxy{
         return;
       }
       if(pathname!=='/v1/messages'||req.method!=='POST'){res.writeHead(404).end();return;}
-      const body=await readBody(req),request=JSON.parse(body.toString('utf8'));
+      const body=await readBody(req);
+      request=JSON.parse(body.toString('utf8'));
       const isResponses=route.mode==='responses';
       const payload=JSON.stringify(isResponses?toOpenAIResponsesRequest(request):toOpenAIRequest(request));
       const upstream=await this.fetch(joinUrl(route.baseUrl,isResponses?'/responses':'/chat/completions'),{method:'POST',headers:upstreamHeaders(req.headers,true),body:payload,signal:controller.signal,redirect:'manual'});
+      trace('upstream_http',{status:upstream.status,stream:Boolean(request.stream)});
       if(upstream.status>=300&&upstream.status<400)throw Error('不转发服务商重定向');
       if(!upstream.ok){
         const raw=upstream.body?await readBody(upstream.body):Buffer.alloc(0);
-        res.writeHead(upstream.status,{'content-type':'application/json'}).end(JSON.stringify(mapError(upstream.status,raw)));
+        const error=mapError(upstream.status,raw);
+        let detail=error.error.message;
+        try {
+          const parsed=JSON.parse(raw.toString('utf8')), fields=parsed?.error || parsed;
+          if (fields && typeof fields==='object') detail=[detail,...['type','code','param'].flatMap(key=>
+            typeof fields[key]==='string'||typeof fields[key]==='number'?[key+'='+fields[key]]:[])].join('\n');
+        } catch { if(raw.length)detail=raw.toString('utf8'); }
+        trace('upstream_error_body',{status:upstream.status,bytes:raw.length,text:redact(detail)});
+        res.writeHead(upstream.status,{'content-type':'application/json'}).end(JSON.stringify(error));
         return;
       }
       const type=upstream.headers.get('content-type')||'application/json';
       if(type.includes('text/event-stream')){
         res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache'});
         ping=setInterval(()=>res.write(frame({type:'ping'})),10000);ping.unref();
-        const adapter=isResponses?new ResponsesStreamAdapter(request.model):new StreamAdapter(request.model);let bytes=0;
+        adapter=isResponses?new ResponsesStreamAdapter(request.model):new StreamAdapter(request.model);
         for await(const chunk of upstream.body){
           bytes+=chunk.byteLength;if(bytes>LIMIT)throw Error('响应超过大小限制');
           const out=adapter.push(chunk);if(out)res.write(out);
         }
         const tail=adapter.end();if(tail)res.write(tail);
+        trace('upstream_stream_end',{
+          messageId:adapter.id,bytes,terminal:adapter.terminal,done:adapter.sawDone,
+          lastUsage:adapter.lastUsage,hasFinishReason:Boolean(adapter.finishReason),hasTools:adapter.hasToolUse,failed:adapter.failed
+        });
+        if(adapter.failure)trace('upstream_error_body',{messageId:adapter.id,terminal:adapter.terminal,text:redact(adapter.failure)});
         res.end();
       }else{
         const raw=upstream.body?await readBody(upstream.body):Buffer.alloc(0);
         const parsed=JSON.parse(raw.toString('utf8'));
         const msg=isResponses?toAnthropicFromResponses(parsed,request.model):toAnthropicMessage(parsed,request.model);
+        trace('upstream_reply',{messageId:msg.id,bytes:raw.length,reason:msg.stop_reason,stream:Boolean(request.stream)});
         if(request.stream)res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache'}).end(messageSSE(msg));
         else res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(msg));
       }
     }catch(e){
+      if(request){
+        trace('upstream_transport_error',{messageId:adapter?.id,bytes,aborted:controller.signal.aborted});
+        if(!controller.signal.aborted)trace('upstream_error_body',{messageId:adapter?.id,text:redact(e.stack||e.message)});
+      }
       if(controller.signal.aborted||res.destroyed)return;
       const error={type:'error',error:{type:'invalid_request_error',message:'OpenAI 兼容模式：'+(e.message||'响应处理失败')}};
       if(res.headersSent)res.end(frame(error));else res.writeHead(400,{'content-type':'application/json'}).end(JSON.stringify(error));

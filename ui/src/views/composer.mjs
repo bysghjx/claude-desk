@@ -2,6 +2,7 @@
 // slash commands and @ mentions. Sending goes through actions.
 import { $, escape } from '../core/dom.mjs';
 import { guarded, showImage } from '../core/ui.mjs';
+import { contextMeter } from '../lib/metrics.mjs';
 
 export const levels=['low','medium','high','xhigh','max'];
 export const levelNames=['低','中','高','很高','最高'];
@@ -18,17 +19,31 @@ export const modes=[
 // Models the provider names in its own way (a gateway's ocx-claude-claude--claude-opus-5-5,
 // or anything not called claude-…) come first, Claude models among them first; the
 // plain claude-… names follow, since a gateway may route those to another provider.
+export const isLongModel = id => /\[1m\]$/i.test(id);
+const baseModel = id => id.replace(/\[1m\]$/i, '').replace(/-\d{8}$/, '');
 export function orderModels(ids){
   const plain=ids.filter(id=>/^claude-/.test(id)),own=ids.filter(id=>!/^claude-/.test(id));
   const claude=id=>/claude-(opus|sonnet|haiku|fable)-/.test(id);
-  return{own:[...own.filter(claude),...own.filter(id=>!claude(id))],plain};
+  const adjacent = models => {
+    const variants = new Set(models.filter(isLongModel).map(baseModel));
+    return [...Map.groupBy(models, id => variants.has(baseModel(id)) ? baseModel(id) : id).values()].flat();
+  };
+  return{own:adjacent([...own.filter(claude),...own.filter(id=>!claude(id))]),plain:adjacent(plain)};
+}
+// Gateway prefixes stay visible beside the model name.
+export function modelName(id) {
+  const long = isLongModel(id);
+  const m = /^(.*?)claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(.*)$/.exec(long ? baseModel(id) : id);
+  if (!m) return id;
+  const prefix = m[1].replace(/[-_:/.]+$/, '');
+  return `Claude ${m[2][0].toUpperCase()+m[2].slice(1)} ${m[3]}${m[4]?'.'+m[4]:''}${m[5]?' '+m[5].replace(/^-/, ''):''}${prefix?' · '+prefix:''}${long?' · 1M 上下文':''}`;
 }
 export function modeListHtml(current){
   return modes.map(mode=>`<button type="button" class="mode-choice ${mode.id===current?'selected':''} ${mode.advanced?'advanced':''}" data-mode="${mode.id}" role="option" aria-selected="${mode.id===current}"><svg class="mode-choice-icon" viewBox="0 0 16 16" aria-hidden="true">${mode.icon}</svg><span class="mode-choice-copy"><strong>${mode.name}${mode.tag?`<small class="mode-tag">${mode.tag}</small>`:''}</strong><span>${mode.description}</span></span>${mode.id===current?'<span class="mode-choice-check">✓</span>':''}</button>`).join('');
 }
 
 export function createComposer({ store, api, toast, actions }) {
-  let references=[],images=[],saveTimer,ready=false,menuItems=[],menuIndex=0,menuToken=null,menuGeneration=0,historyIndex=-1,historyDraft=null,filesCache=null,modelsLoading=false;
+  let references=[],images=[],saveTimer,ready=false,menuItems=[],menuIndex=0,menuToken=null,menuGeneration=0,historyIndex=-1,historyDraft=null,filesCache=null,modelRequest=null;
   const commands=[
     {name:'new',description:'在当前项目里开始新任务',action:()=>actions().newTask()},
     {name:'model',description:'选择本次任务使用的 Claude 模型',action:()=>openPicker('model')},
@@ -38,14 +53,6 @@ export function createComposer({ store, api, toast, actions }) {
     {name:'stop',description:'停止当前会话正在执行的任务',action:()=>actions().stop()},
     {name:'help',description:'查看输入框快捷用法',action:()=>toast('/ 选择命令 · @ 引用文件 · @@ 引用会话 · ↑ ↓ 召回历史消息 · Shift+Enter 换行')}
   ];
-  // A gateway's prefixed ID (e.g. ocx-claude-claude--claude-opus-5-5) keeps its prefix
-  // after the name, so it is not mistaken for the plain model.
-  function modelName(id) {
-    const m=/^(.*?)claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(.*)$/.exec(id);
-    if(!m)return id;
-    const prefix=m[1].replace(/[-_:/.]+$/,'');
-    return `Claude ${m[2][0].toUpperCase()+m[2].slice(1)} ${m[3]}${m[4]?'.'+m[4]:''}${m[5]?' '+m[5].replace(/^-/, ''):''}${prefix?' · '+prefix:''}`;
-  }
   function options(){return{model:$('#model').value,effort:$('#effort').value,mode:$('#mode').value};}
   function capture(){return{text:$('#prompt').value,references:structuredClone(references),images:images.filter(i=>i.data||i.path).map(({preview,ready,...image})=>image),options:options()};}
   function payload(){store.drafts.set(store.selected||'new',capture());return{selectedThread:store.selected,projectId:store.projectId,drafts:Object.fromEntries([...store.drafts].map(([id,draft])=>[id,draft&&typeof draft==='object'?{...draft,images:undefined}:draft])),panelTab:store.panelTab,panelHidden:$('#inspector').hidden,showAllThreads:true};}
@@ -53,7 +60,8 @@ export function createComposer({ store, api, toast, actions }) {
   async function persist(){if(!ready)return;const slow=setTimeout(()=>{$('#save-indicator').textContent='正在保存…';},600);try{await api('ui:save',payload());$('#save-indicator').textContent='';$('#save-indicator').classList.remove('error');}catch(e){$('#save-indicator').textContent='保存失败';$('#save-indicator').classList.add('error');toast('本地保存失败：'+e.message);}finally{clearTimeout(slow);}}
   function save(){if(!ready)return;store.emit('composer');clearTimeout(saveTimer);saveTimer=setTimeout(persist,220);}
   function syncPickers(){
-    $('#model-label').textContent=modelName($('#model').value);$('#picker-model-label').textContent=modelName($('#model').value);$('#model-toggle').title=$('#model').value;
+    const model=$('#model').value;
+    $('#model-label').textContent=displayModelName(model);$('#picker-model-label').textContent=displayModelName(model);$('#model-toggle').title=model;
     const index=Math.max(0,levels.indexOf($('#effort').value));
     $('#effort-label').textContent=levelNames[index];$('#effort-value').textContent=levelNames[index];$('#effort-description').textContent=descriptions[index];$('#effort-slider').value=index;$('#effort-slider').setAttribute('aria-valuetext',levelNames[index]);$('.effort-track').style.setProperty('--effort-fill',`${index*25}%`);$('#model-picker').title=descriptions[index];renderUsage();
     document.querySelectorAll('[data-effort]').forEach(b=>{b.classList.toggle('selected',b.dataset.effort===levels[index]);b.setAttribute('aria-pressed',String(b.dataset.effort===levels[index]));});
@@ -140,27 +148,31 @@ export function createComposer({ store, api, toast, actions }) {
   }
   function renderUsage(){
     const t=store.current(),usage=t?.contextUsage;
-    const used=Number.isFinite(usage?.usedTokens)?usage.usedTokens:null;
-    const limit=Number.isFinite(usage?.contextWindow)&&usage.contextWindow>0?usage.contextWindow:null;
-    const percent=used!==null&&limit!==null?Math.min(100,Math.max(0,Math.round(used/limit*100))):null;
-    const label=percent===null?'—':`${percent}%`;
-    $('#context-percent').textContent=percent===null?'':label;$('#usage-percent-detail').textContent=percent===null?'暂无统计':label;$('#context-usage').classList.toggle('usage-unknown',percent===null);
-    $('#usage-ring').setAttribute('stroke-dashoffset',String(100-(percent||0)));
-    $('#context-usage').classList.toggle('usage-high',percent!==null&&percent>=80);
+    const {used,limit,label,detail,fill}=contextMeter(usage), unknown=used===null||limit===null;
+    const button=$('#context-usage');
+    $('#context-percent').textContent=label;
+    $('#usage-percent-detail').textContent=detail;
+    button.classList.toggle('usage-unknown',unknown);
+    button.classList.toggle('usage-filled',fill>0);
+    button.classList.toggle('usage-high',fill>=80);
+    $('#usage-ring').setAttribute('stroke-dashoffset',String(100-fill));
     const number=value=>Number.isFinite(value)?value.toLocaleString():'未返回';
     const lastTurn=t?.turns.at(-1),last=lastTurn?.usage;
     const lastInput=last?(last.input||0)+(last.cache||0)+(last.cacheWrite||0):null;
     const reserved=Number.isFinite(usage?.reservedTokens)?usage.reservedTokens:0;
-    const summary=percent===null?'上下文用量：等待 CLI 返回完整统计':`上下文已用 ${label}，约 ${number(used)} / ${number(limit)} tokens`;
-    $('#context-usage').title=summary;$('#context-usage').setAttribute('aria-label',summary);
+    const summary=unknown?'上下文用量：等待 CLI 返回完整统计':`上下文已用 ${detail}，约 ${number(used)} / ${number(limit)} tokens`;
+    const windowSource = limit === null ? 'CLI 尚未返回' : usage.windowSource === 'cli' ? 'CLI 详细统计' : usage.windowSource === 'model' ? 'CLI 回合结果中的模型窗口' : '';
+    button.title=summary;button.setAttribute('aria-label',summary);
     const rows=[
       ['最近上下文',used===null?'暂无统计':`${number(used)} tokens`],
-      ['上下文上限',limit===null?'CLI 尚未返回':`${number(limit)} tokens`],
+      ['上下文上限',limit===null?'CLI 尚未返回':`${number(limit)} tokens`,windowSource],
+      ...(usage?.modelContextWindow > 0 && limit !== null && usage.modelContextWindow !== limit
+        ? [['模型报告窗口',`${number(usage.modelContextWindow)} tokens`,'CLI 回合结果中的模型窗口']] : []),
       ['剩余空间',used!==null&&limit!==null?`${number(Math.max(0,limit-used-reserved))} tokens`:'暂无统计'],
       ['统计模型',usage?.model||'发送后更新'],
       [`本轮累计${lastTurn?.requests?`（${lastTurn.requests} 次请求）`:''}`,last?`输入 ${number(lastInput)} / 输出 ${number(last.output)}`:'暂无统计']
     ];
-    $('#usage-details').innerHTML=rows.map(([name,value])=>`<div class="usage-detail-row"><span>${escape(name)}</span><strong>${escape(value)}</strong></div>`).join('');
+    $('#usage-details').innerHTML=rows.map(([name,value,source])=>`<div class="usage-detail-row"${source?` title="${escape(source)}"`:''}><span>${escape(name)}</span><strong>${escape(value)}</strong></div>`).join('');
     if(!$('#usage-picker').hidden){
       if(breakdownThread!==store.selected){loadBreakdown('summary');return;}
       syncUsageButtons();
@@ -208,25 +220,65 @@ export function createComposer({ store, api, toast, actions }) {
   }
   function hidePromptMenu(){menuGeneration++;$('#prompt-menu').hidden=true;$('#prompt').removeAttribute('aria-activedescendant');menuItems=[];menuToken=null;}
   function closeAll(){closePickers();hidePromptMenu();}
+  const activeProvider = () => store.state.providers?.active || '';
+  const displayModelName = id => !isLongModel(id) && store.state.settings.longContextModels?.[activeProvider()]?.includes(id)
+    ? `${modelName(id)} · 1M` : modelName(id);
+  function modelCatalog(){
+    const select = $('#model');
+    const manual = [...select.options].filter(o => !o.dataset.fetched || o.selected).map(o => o.value);
+    return [...new Set([...(store.state.availableModels || []), ...manual])];
+  }
   function renderModels(){
-    const query=$('#model-search').value.trim().toLowerCase(),chosen=$('#model').value;
-    const models=[...new Set([...(store.state.availableModels||[]),...[...$('#model').options].map(x=>x.value)])];
-    const filtered=models.filter(id=>!query||`${id} ${modelName(id)}`.toLowerCase().includes(query));
+    const typed = $('#model-search').value.trim(), query = typed.toLowerCase(), chosen = $('#model').value;
+    const hidden = new Set(store.state.settings.hiddenModels?.[activeProvider()] || []);
+    const filtered = modelCatalog().filter(id => !hidden.has(id) && `${id} ${displayModelName(id)}`.toLowerCase().includes(query));
     $('#model-provider').textContent=store.state.provider?.host||'';
     const {own,plain}=orderModels(filtered),sections=own.length&&plain.length;
-    const choice=id=>`<button class="model-choice ${id===chosen?'selected':''}" data-model="${escape(id)}" role="option" aria-selected="${id===chosen}"><span class="choice-icon">✳</span><span class="choice-copy"><strong>${escape(modelName(id))}</strong><small>${escape(id)}</small></span>${id===chosen?'<span class="choice-check">✓</span>':''}</button>`;
+    const choice=id=>`<button class="model-choice ${id===chosen?'selected':''}" data-model="${escape(id)}" role="option" aria-selected="${id===chosen}"><span class="choice-icon">✳</span><span class="choice-copy"><strong>${escape(displayModelName(id))}</strong><small>${escape(id)}</small></span>${id===chosen?'<span class="choice-check">✓</span>':''}</button>`;
     $('#model-list').innerHTML=sections?`<div class="model-section">服务商提供的模型</div>${own.map(choice).join('')}<div class="model-section" title="网关可能把不带前缀的名称发给别的服务商">通用名称 · 可能被网关转到其他服务商</div>${plain.map(choice).join('')}`:[...own,...plain].map(choice).join('');
-    if(!filtered.length){$('#model-list').innerHTML=/^[\w.:/\-\[\]]{1,150}$/.test(query)?`<button class="model-choice" data-model="${escape($('#model-search').value.trim())}"><span class="choice-icon">＋</span><span class="choice-copy"><strong>使用这个模型 ID</strong><small>${escape($('#model-search').value.trim())}</small></span></button>`:'<div class="prompt-empty">没有匹配的模型</div>';}
+    if (!filtered.length) {
+      const manual = /^[\w.:/\-\[\]]{1,150}$/.test(typed) && ![...hidden].some(id => id.toLowerCase() === query);
+      $('#model-list').innerHTML = manual
+        ? `<button class="model-choice" data-model="${escape(typed)}"><span class="choice-icon">＋</span><span class="choice-copy"><strong>使用这个模型 ID</strong><small>${escape(typed)}</small></span></button>`
+        : `<div class="prompt-empty">${query ? '没有匹配的模型' : '没有可显示的模型，请在「设置 → Claude」中管理模型显示'}</div>`;
+    }
   }
-  async function refreshModels(){
-    if(modelsLoading)return store.state.availableModels||[];modelsLoading=true;$('#model-refresh').disabled=true;$('#model-status').textContent='正在读取服务商的模型列表…';
-    try{const models=await api('models');store.state.availableModels=models;
-      // Models added by an earlier fetch (another provider's) go, except the one still selected.
-      for(const o of [...$('#model').options])if(o.dataset.fetched&&!models.includes(o.value)&&o.value!==$('#model').value)o.remove();
-      for(const m of models)if(![...$('#model').options].some(x=>x.value===m)){const o=new Option(m,m);o.dataset.fetched='1';$('#model').add(o);}
-      renderModels();$('#model-status').textContent=`${models.length} 个服务商模型 · 点击即可选择`;return models;}
-    catch(e){$('#model-status').textContent='未能刷新：'+e.message;throw e;}
-    finally{modelsLoading=false;$('#model-refresh').disabled=false;}
+  function refreshModels({force = false} = {}){
+    const provider = activeProvider();
+    if (!force && modelRequest?.provider === provider) return modelRequest.promise;
+    $('#model-refresh').disabled = true;
+    $('#model-status').textContent = '正在读取服务商的模型列表…';
+    const request = modelRequest = {provider};
+    const current = () => modelRequest === request && activeProvider() === provider;
+    request.promise = (async () => {
+      try {
+        const {models,limits} = await api('models');
+        if (!current()) return [];
+        store.state.availableModels = models;
+        store.state.settings.modelLimits = {...store.state.settings.modelLimits,[provider]:limits};
+        // Keep a selected model available to its current conversation.
+        for (const o of [...$('#model').options]) if (o.dataset.fetched && !models.includes(o.value) && !o.selected) o.remove();
+        for (const id of models) if (![...$('#model').options].some(o => o.value === id)) {
+          const option = new Option(id, id);
+          option.dataset.fetched = '1';
+          $('#model').add(option);
+        }
+        renderModels();
+        store.emit('models');
+        $('#model-status').textContent = `已读取 ${models.length} 个服务商模型`;
+        return models;
+      } catch (e) {
+        if (!current()) return [];
+        $('#model-status').textContent = '未能刷新：' + e.message;
+        throw e;
+      } finally {
+        if (modelRequest === request) {
+          modelRequest = null;
+          $('#model-refresh').disabled = false;
+        }
+      }
+    })();
+    return request.promise;
   }
   function openPicker(name){
     if(name==='effort')name='model';
@@ -335,10 +387,12 @@ export function createComposer({ store, api, toast, actions }) {
   $('#prompt-menu-list').onmousedown=event=>event.preventDefault();
   $('#prompt-menu-list').onclick=event=>{const b=event.target.closest('[data-menu-index]');if(b)chooseMenu(Number(b.dataset.menuIndex)).catch(e=>toast(e.message));};
   document.addEventListener('pointerdown',event=>{
+    if (event.target.closest('#model-visibility')) return;
     if(!event.target.closest('.composer-popover,.picker-toggle,#add-context'))closePickers();
     if(!event.target.closest('#prompt-menu,#prompt,#add-menu'))hidePromptMenu();
   },true);
   document.addEventListener('keydown',event=>{if(event.key==='Escape'){
+    if (document.querySelector('dialog:modal')) return;
     if(!$('#model-list-picker').hidden){closePickers();$('#model-picker').hidden=false;$('#model-toggle').setAttribute('aria-expanded','true');$('#model-list-toggle').focus();return;}
     const trigger=!$('#model-picker').hidden?$('#model-toggle'):!$('#mode-picker').hidden?$('#mode-toggle'):!$('#usage-picker').hidden?$('#context-usage'):null;closeAll();trigger?.focus();
   }});
@@ -392,7 +446,9 @@ export function createComposer({ store, api, toast, actions }) {
   // Models a fetch added (a provider's own list), and dropping them when that provider is left.
   const fetchedModels=()=>[...$('#model').options].filter(o=>o.dataset.fetched).map(o=>o.value);
   function dropModels(ids){for(const o of [...$('#model').options])if(ids.includes(o.value))o.remove();syncPickers();}
-  function ensureModel(model){if(!model)return;if(![...$('#model').options].some(x=>x.value===model))$('#model').add(new Option(model,model));$('#model').value=model;syncPickers();}
+  function ensureModel(model){if(!model)return;if(![...$('#model').options].some(x=>x.value===model)){
+    const option=new Option(model,model);if(store.state.availableModels?.includes(model))option.dataset.fetched='1';$('#model').add(option);
+  }$('#model').value=model;syncPickers();}
   // Grows with the text (CSS keeps it to a quarter of the window); an empty box keeps its default height (placeholder text does not count).
   function autosize(){const prompt=$('#prompt');prompt.style.height='auto';prompt.style.height=prompt.value?Math.min(200,Math.max(52,prompt.scrollHeight))+'px':'';}
   function setText(text){$('#prompt').value=text;autosize();store.emit('composer');}
@@ -409,7 +465,7 @@ export function createComposer({ store, api, toast, actions }) {
   // A narrower window or an opened side panel wraps the text onto more lines.
   let promptWidth=0;new ResizeObserver(([entry])=>{const width=Math.round(entry.contentRect.width);if(width!==promptWidth){promptWidth=width;if($('#prompt').value)autosize();}}).observe($('#prompt'));
   function setMode(mode){if(modes.some(m=>m.id===mode)&&$('#mode').value!==mode){$('#mode').value=mode;optionChanged();}}
-  return{capture,imagesReady,quote,restore,clear,save,syncPickers,renderUsage,refreshModels,fetchedModels,dropModels,options,ensureModel,setText,isEmpty,setMode,addReference,
+  return{capture,imagesReady,quote,restore,clear,save,syncPickers,renderUsage,refreshModels,modelCatalog,renderModels,fetchedModels,dropModels,options,ensureModel,setText,isEmpty,setMode,addReference,
     focus:()=>$('#prompt').focus(),focusProject:()=>$('#home-project')?.focus(),
     initialize(){ready=true;syncPickers();renderModels();save();}};
 }

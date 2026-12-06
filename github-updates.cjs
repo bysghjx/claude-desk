@@ -54,20 +54,22 @@ class GitHubUpdates {
   constructor({ version, downloadDir, fetch = globalThis.fetch, now = Date.now, network = {} }) {
     Object.assign(this, { version, downloadDir, fetch, now });
     this.network = normalizeUpdateNetwork(network);
-    this.checkedAt = 0; this.result = null; this.checking = null; this.downloading = null;
+    this.checkRevision = 0; this.checkedAt = 0; this.result = null; this.checking = null; this.downloading = null;
   }
   async configure(network) {
     const next = normalizeUpdateNetwork(network);
     if (this.downloading) throw Error('请等待更新包下载完成后再修改更新设置');
     if (this.checking) await this.checking;
     if (this.downloading) throw Error('请等待更新包下载完成后再修改更新设置');
-    this.network = next; this.result = null; this.checkedAt = 0;
+    this.network = next; this.invalidate();
     return next;
   }
+  invalidate() { this.checkRevision++; this.result = null; this.checkedAt = 0; }
   async check(force = false) {
     if (this.checking) return this.checking;
     const interval = this.result?.status === 'error' ? 60000 : CHECK_INTERVAL;
     if (!force && this.result && this.now() - this.checkedAt < interval) return this.result;
+    const revision = this.checkRevision;
     this.checking = (async () => {
       try {
         const options = { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ClaudeDesk/' + this.version, 'X-GitHub-Api-Version': '2022-11-28' }, signal: AbortSignal.timeout(15000) };
@@ -104,7 +106,11 @@ class GitHubUpdates {
         return { status: 'error', message: '无法检查 GitHub 更新：' + e.message, releaseUrl: RELEASES };
       }
     })();
-    try { this.result = await this.checking; this.checkedAt = this.now(); return this.result; }
+    try {
+      const result = await this.checking;
+      if (revision === this.checkRevision) { this.result = result; this.checkedAt = this.now(); }
+      return result;
+    }
     finally { this.checking = null; }
   }
   async download(update, progress = () => {}) {
@@ -196,4 +202,4 @@ class GitHubUpdates {
   }
 }
 
-module.exports = { GitHubUpdates, releaseInfo, CHECK_INTERVAL, RELEASES };
+module.exports = { GitHubUpdates, releaseInfo, CHECK_INTERVAL, RELEASES, REPOSITORY };

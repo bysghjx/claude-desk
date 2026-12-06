@@ -3,6 +3,9 @@ const allowed=new Set(['codex:list','codex:preview','codex:import','claude:list'
 allowed.add('update:releases');
 allowed.add('update:settings');
 allowed.add('cli:version');
+allowed.add('models:visibility');
+allowed.add('models:long-context');
+for (const action of ['collect', 'save', 'github', 'sessions', 'transcript', 'trace:renderer','renderer-error']) allowed.add('bug-report:'+action);
 contextBridge.exposeInMainWorld('desk',{
   invoke:(name,...args)=>{if(!allowed.has(name))throw Error('Unsupported action');return ipcRenderer.invoke(name,...args);},
   onUpdateProgress:callback=>{const listener=(_event,value)=>callback(value);ipcRenderer.on('update:progress',listener);return()=>ipcRenderer.removeListener('update:progress',listener);},

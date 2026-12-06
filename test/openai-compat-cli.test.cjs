@@ -4,13 +4,14 @@ const {Engine,JsonStore}=require('../engine.cjs');const {OpenAICompatProxy}=requ
 
 const sse=obj=>`data: ${JSON.stringify(obj)}\n\n`;
 
-test('real Claude Code executes Read tool and finishes through OpenAI-compatible proxy',{skip:process.platform!=='win32',timeout:120000},async()=>{
+test('real Claude Code executes Read and replaces an interrupted stream through the OpenAI-compatible proxy',{skip:process.platform!=='win32',timeout:120000},async()=>{
   const scratch=path.resolve(__dirname,'../../../work/openai-cli-tests');fs.mkdirSync(scratch,{recursive:true});
   const root=fs.mkdtempSync(path.join(scratch,'compat-')),target=path.join(root,'note.txt');
   fs.writeFileSync(target,'OPENAI_COMPAT_READ_OK_9481\n');
   const cli=path.join(path.dirname(require.resolve('@anthropic-ai/claude-agent-sdk-win32-x64/package.json')),'claude.exe');
   const {query}=await import('@anthropic-ai/claude-agent-sdk');
   const seen=[],states=[],diags=[];let requests=0,sawToolResult=false;
+  const reply='Verified file token: OPENAI_COMPAT_READ_OK_9481';
   const upstream=http.createServer(async(req,res)=>{
     const parts=[];for await(const chunk of req)parts.push(chunk);
     const body=parts.length?JSON.parse(Buffer.concat(parts)):{};
@@ -19,22 +20,24 @@ test('real Claude Code executes Read tool and finishes through OpenAI-compatible
     const toolMsg=(body.messages||[]).findLast(m=>m.role==='tool');
     const hasRead=(body.tools||[]).some(t=>t.function?.name==='Read');
     if(toolMsg&&String(toolMsg.content).includes('OPENAI_COMPAT_READ_OK_9481'))sawToolResult=true;
+    if(toolMsg&&!body.stream){
+      res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({
+        model:body.model,choices:[{message:{content:reply},finish_reason:'stop'}],
+        usage:{prompt_tokens:140,completion_tokens:15}
+      }));
+      return;
+    }
     res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8'});
     if(hasRead&&!toolMsg){
       const args=JSON.stringify({file_path:target}),mid=Math.floor(args.length/2);
       res.write(sse({model:body.model,choices:[{delta:{reasoning_content:'Need to read the file first.'}}]}));
       res.write(sse({model:body.model,choices:[{delta:{tool_calls:[{index:0,id:'call_read_1',type:'function',function:{name:'Read',arguments:args.slice(0,mid)}}]}}]}));
       res.write(sse({model:body.model,choices:[{delta:{tool_calls:[{index:0,function:{arguments:args.slice(mid)}}]}}]}));
-      res.write(sse({model:body.model,choices:[{delta:{},finish_reason:'tool_calls'}]}));
       res.write(sse({model:body.model,choices:[],usage:{prompt_tokens:100,completion_tokens:25}}));
       res.end('data: [DONE]\n\n');
       return;
     }
-    const reply=sawToolResult?'Verified file token: OPENAI_COMPAT_READ_OK_9481':'OK';
-    res.write(sse({model:body.model,choices:[{delta:{content:reply}}]}));
-    res.write(sse({model:body.model,choices:[{delta:{},finish_reason:'stop'}]}));
-    res.write(sse({model:body.model,choices:[],usage:{prompt_tokens:140,completion_tokens:15}}));
-    res.end('data: [DONE]\n\n');
+    res.end(sse({model:body.model,choices:[{delta:{content:'INTERRUPTED_ATTEMPT'}}]}));
   });
   await new Promise(resolve=>upstream.listen(0,'127.0.0.1',resolve));
   const proxy=new OpenAICompatProxy();await proxy.start();
@@ -58,9 +61,11 @@ test('real Claude Code executes Read tool and finishes through OpenAI-compatible
     assert.equal(sawToolResult,true,'fake OpenAI upstream should receive Read tool result');
     const turn=thread.turns.at(-1);
     assert.equal(turn.tools[0].name,'Read');assert.equal(turn.tools[0].status,'done');
-    assert.match(turn.answer,/OPENAI_COMPAT_READ_OK_9481/);
+    assert.equal(turn.answer,reply);
+    assert.deepEqual(turn.items.filter(item=>item.type==='text'),[{type:'text',text:reply}]);
     const chatReqs=seen.filter(r=>r.url==='/v1/chat/completions');
     assert.ok(chatReqs.length>=2);
+    assert.ok(chatReqs.some(r=>!r.stream&&r.messages.some(m=>m.role==='tool')),'CLI should fall back to a non-streaming request');
     assert.equal(chatReqs[0].headers.authorization,'Bearer dummy-openai-token');
     assert.equal(chatReqs[0].headers['x-api-key'],undefined);
     assert.equal(chatReqs[0].headers['anthropic-version'],undefined);

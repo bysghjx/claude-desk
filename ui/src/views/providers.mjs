@@ -23,6 +23,7 @@ export function createProviders({ store, api, toast, confirm, env, composer }) {
   function render() { setHtml($('#provider-list'), providerListHtml(state(), store.state.provider)); }
   function apply(result) {
     store.state.providers = { active: result.active, providers: result.providers };
+    store.state.settings.modelLimits = result.modelLimits || {};
     env.showProvider(result.provider); render();
   }
   function syncFormat() {
@@ -55,9 +56,17 @@ export function createProviders({ store, api, toast, confirm, env, composer }) {
   // model is not offered (the provider's own names first, then its configured list).
   async function activate(id) {
     apply(await api('providers:activate', id));
+    const result = await loadProviderModels(id);
+    if (!result) return;
+    const {chosen, fetched, failure} = result;
+    toast(`已切换到${chosen ? `「${chosen.name}」` : ' Claude Code 自己的配置'}，从每个会话的下一条消息开始生效${fetched.length ? `；读到 ${fetched.length} 个模型` : failure ? `；模型列表没读到（${failure}）` : ''}`);
+  }
+  async function loadProviderModels(id) {
     const chosen = state().providers.find(p => p.id === id), model = composer.options().model, stale = composer.fetchedModels();
-    store.state.availableModels = chosen?.models?.length ? chosen.models : [];
-    let fetched = [], failure = ''; try { fetched = await composer.refreshModels(); } catch (e) { failure = e.message; }
+    store.state.availableModels = chosen?.models || [];
+    store.emit('models');
+    let fetched = [], failure = ''; try { fetched = await composer.refreshModels({force:true}); } catch (e) { failure = e.message; }
+    if (state().active !== id) return null;
     const offered = [...new Set([...(chosen?.models || []), ...fetched])], gone = stale.filter(m => !offered.includes(m));
     // A model only the previous provider offered falls back to the plain Claude name when the new list is unknown.
     let next = offered.length && !offered.includes(model) ? chosen?.models?.[0] || orderModels(fetched).own[0] || (fetched.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : fetched[0]) : '';
@@ -67,7 +76,8 @@ export function createProviders({ store, api, toast, confirm, env, composer }) {
       composer.ensureModel(next);
       store.state.settings = { ...store.state.settings, model: next }; await api('settings', store.state.settings);
     }
-    toast(`已切换到${chosen ? `「${chosen.name}」` : ' Claude Code 自己的配置'}，从每个会话的下一条消息开始生效${fetched.length ? `；读到 ${fetched.length} 个模型` : failure ? `；模型列表没读到（${failure}）` : ''}`);
+    store.emit('models');
+    return {chosen, fetched, failure};
   }
 
   $('#provider-list').addEventListener('click', guarded(toast, async event => {
@@ -77,7 +87,9 @@ export function createProviders({ store, api, toast, confirm, env, composer }) {
     if (remove) {
       const p = state().providers.find(x => x.id === remove.dataset.providerRemove); if (!p) return;
       if (!await confirm({ title: `删除服务商「${p.name}」？`, description: p.id === state().active ? '它正在使用中，删除后改回 Claude Code 自己的配置。' : '保存的密钥会一起删除。', label: '删除' })) return;
+      const wasActive = p.id === state().active;
       apply(await api('providers:remove', p.id)); if (editing === p.id) closeForm();
+      if (wasActive) await loadProviderModels(state().active);
     }
   }));
   $('#provider-add').addEventListener('click', () => openForm());
@@ -106,7 +118,11 @@ export function createProviders({ store, api, toast, confirm, env, composer }) {
   form.addEventListener('submit', guarded(toast, async () => {
     const first = !state().providers.length, result = await api('providers:save', values()); apply(result); closeForm();
     // The provider in use takes its edited list in the model picker right away.
-    if (result.id === result.active) { store.state.availableModels = []; composer.refreshModels().catch(() => {}); }
+    if (result.id === result.active) {
+      store.state.availableModels = result.providers.find(p => p.id === result.id)?.models || [];
+      store.emit('models');
+      composer.refreshModels({force:true}).catch(() => {});
+    }
     toast('服务商已保存' + (result.id === result.active ? '，从每个会话的下一条消息开始生效' : first ? '，点它即可切换' : ''));
   }));
   $('#settings-dialog').addEventListener('close', closeForm);

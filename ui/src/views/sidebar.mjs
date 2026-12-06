@@ -14,6 +14,7 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
   const expanded = new Set();
   const collapsed = new Set((() => { try { return JSON.parse(localStorage.getItem('collapsedProjects') || '[]'); } catch { return []; } })());
   let renaming = null, signature = '';
+  let dragging = null, draggingProject = null;
 
   function row(t) {
     const editing = renaming === t.id;
@@ -35,7 +36,7 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
     if (!archivedView && !query || chats.length) html += `<div class="chat-group" data-drop-project=""><div class="tree-section chats-head">对话<button class="project-new" data-new-chat title="新对话（不属于任何项目）" aria-label="新对话">+</button></div>${chats.length ? chats.slice(0, expanded.has('chats') || query ? chats.length : VISIBLE_LIMIT).map(row).join('') + (chats.length > VISIBLE_LIMIT && !expanded.has('chats') && !query ? `<button class="tree-more" data-expand-project="chats">显示其余 ${chats.length - VISIBLE_LIMIT} 个</button>` : '') : `<div class="tree-empty">${archivedView ? '没有归档的对话' : '不选项目直接提问，会出现在这里'}</div>`}</div><div class="tree-section">项目</div>`;
     for (const { p, threads } of groups) {
       const folded = !query && collapsed.has(p.id), limit = expanded.has(p.id) || query ? threads.length : VISIBLE_LIMIT;
-      html += `<div class="project-block" data-project-block="${escape(p.id)}"><div class="project-group ${selectedProject === p.id ? 'selected' : ''}" data-drop-project="${escape(p.id)}" draggable="true" data-drag-project="${escape(p.id)}"><button class="project-head" data-project-toggle="${escape(p.id)}" title="${escape(p.path)}" aria-expanded="${!folded}"><span class="project-chevron ${folded ? 'collapsed' : ''}">▾</span><span class="folder"><svg class="folder-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.6A1.6 1.6 0 0 1 3.6 3h2.5l1.5 1.6h4.8A1.6 1.6 0 0 1 14 6.2v5.2a1.6 1.6 0 0 1-1.6 1.6H3.6A1.6 1.6 0 0 1 2 11.4Z"/></svg></span><span class="project-name">${escape(p.name)}</span>${p.pinned ? `<span class="project-pin" title="已置顶">${PIN_ICON}</span>` : ''}</button><button class="thread-more project-more" data-project-menu="${escape(p.id)}" title="更多操作" aria-label="项目 ${escape(p.name)} 的更多操作">⋯</button><button class="project-new" data-new-in-project="${escape(p.id)}" title="在 ${escape(p.name)} 中新建任务" aria-label="在 ${escape(p.name)} 中新建任务">＋</button></div>`;
+      html += `<div class="project-block" data-project-block="${escape(p.id)}"><div class="project-group ${selectedProject === p.id ? 'selected' : ''}" data-drop-project="${escape(p.id)}"><button class="project-head" type="button" draggable="true" data-drag-project="${escape(p.id)}" data-project-toggle="${escape(p.id)}" title="${escape(p.path)} · 拖动排序" aria-expanded="${!folded}"><span class="project-chevron ${folded ? 'collapsed' : ''}">▾</span><span class="folder"><svg class="folder-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.6A1.6 1.6 0 0 1 3.6 3h2.5l1.5 1.6h4.8A1.6 1.6 0 0 1 14 6.2v5.2a1.6 1.6 0 0 1-1.6 1.6H3.6A1.6 1.6 0 0 1 2 11.4Z"/></svg></span><span class="project-name">${escape(p.name)}</span>${p.pinned ? `<span class="project-pin" title="已置顶">${PIN_ICON}</span>` : ''}</button><button class="thread-more project-more" data-project-menu="${escape(p.id)}" title="更多操作" aria-label="项目 ${escape(p.name)} 的更多操作">⋯</button><button class="project-new" data-new-in-project="${escape(p.id)}" title="在 ${escape(p.name)} 中新建任务" aria-label="在 ${escape(p.name)} 中新建任务">＋</button></div>`;
       if (!folded) html += threads.length ? threads.slice(0, limit).map(row).join('') + (threads.length > limit ? `<button class="tree-more" data-expand-project="${escape(p.id)}">显示其余 ${threads.length - limit} 个</button>` : '') : `<div class="tree-empty">${archivedView ? '没有归档的会话' : '还没有会话'}</div>`;
       html += '</div>';
     }
@@ -46,6 +47,7 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
   }
 
   function render() {
+    if (draggingProject) return;
     const html = treeHtml();
     const archived = store.state.threads.filter(t => t.archived).length;
     $('#show-archived').textContent = store.showArchived ? '← 返回会话' : `已归档${archived ? ' · ' + archived : ''}`;
@@ -132,7 +134,6 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
   $('#search').addEventListener('input', render);
   // Drag a conversation onto a project, or onto 对话, to move it.
   // Drag a project header above or below another project to reorder the list.
-  let dragging = null, draggingProject = null;
   const dropZone = event => event.target.closest?.('[data-drop-project]');
   const clearDrop = () => list.querySelectorAll('.drop-target,.drop-before,.drop-after').forEach(el => el.classList.remove('drop-target', 'drop-before', 'drop-after'));
   // Where the dragged project would land: before or after the block under the pointer.
@@ -140,7 +141,7 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
     const block = event.target.closest?.('[data-project-block]'); if (!block || !draggingProject) return null;
     const pinned = id => Boolean(store.state.projects.find(p => p.id === id)?.pinned);
     if (pinned(block.dataset.projectBlock) !== pinned(draggingProject)) return null;
-    const rect = block.getBoundingClientRect(), after = event.clientY > rect.top + rect.height / 2;
+    const rect = block.firstElementChild.getBoundingClientRect(), after = event.clientY > rect.top + rect.height / 2;
     return { block, id: block.dataset.projectBlock, after };
   }
   function reordered(slot) {
@@ -160,7 +161,13 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
     dragging = rowEl.dataset.dragThread; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', store.thread(dragging)?.title || '');
     rowEl.classList.add('dragging'); closeMenu();
   });
-  list.addEventListener('dragend', () => { list.querySelectorAll('.dragging').forEach(el => el.classList.remove('dragging')); dragging = null; draggingProject = null; clearDrop(); });
+  function finishDrag() {
+    const wasProject = draggingProject !== null;
+    list.querySelectorAll('.dragging').forEach(el => el.classList.remove('dragging'));
+    dragging = null; draggingProject = null; clearDrop();
+    if (wasProject) render();
+  }
+  list.addEventListener('dragend', finishDrag);
   list.addEventListener('dragover', event => {
     if (draggingProject) {
       const slot = projectSlot(event); if (!slot || !reordered(slot)) { clearDrop(); return; }
@@ -178,7 +185,7 @@ export function createSidebar({ store, api, actions, toast, editInstructions }) 
   // Read the target synchronously: dragend (which clears `dragging`) fires right after drop.
   list.addEventListener('drop', event => {
     if (draggingProject) {
-      const slot = projectSlot(event), ids = slot && reordered(slot); clearDrop(); draggingProject = null;
+      const slot = projectSlot(event), ids = slot && reordered(slot); finishDrag();
       if (ids) { event.preventDefault(); guarded(toast, actions.reorderProjects)(ids); }
       return;
     }

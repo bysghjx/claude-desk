@@ -7,6 +7,7 @@ const fs=require('node:fs');const path=require('node:path');const {createHash}=r
 // GitHub Actions. (The packager's appVersion option can't do this: it also rewrites package.json.)
 const FUSE_SENTINEL='dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX',INTEGRITY_FUSE=4,EXE_VERSION=[1,0,0,0];
 const {buildUpdater,UPDATER_EXE}=require('./build-updater.cjs');
+const {prereleaseVersion}=require('../update-version.cjs');
 function integrityChecked(buf){const i=buf.indexOf(FUSE_SENTINEL);return i<0||buf[i+FUSE_SENTINEL.length+2+INTEGRITY_FUSE]!==0x30;}
 async function fixExe(dir){
   const file=path.join(dir,'ClaudeDesk.exe'),buf=fs.readFileSync(file);
@@ -38,19 +39,26 @@ function packCli(source){
 if(require.main===module)(async()=>{
   const {packager}=await import('@electron/packager');
   const source=path.resolve(__dirname,'..');
+  const testBuild=process.argv.includes('--test-build'), stageOnly=process.argv.includes('--stage-only');
   // DESK_BUILD_DIR builds somewhere else, e.g. while the usual folders are open in a running Claude Desk.
   const build=process.env.DESK_BUILD_DIR&&path.resolve(process.env.DESK_BUILD_DIR);
+  if(testBuild&&(!build||!stageOnly))throw Error('测试版必须设置 DESK_BUILD_DIR 并使用 --stage-only');
+  const testVersion=process.env.DESK_TEST_VERSION;
+  if(testVersion&&(!testBuild||!prereleaseVersion(testVersion)))throw Error('DESK_TEST_VERSION 只接受独立测试构建的预发布版本号');
+  const version=testVersion||require('../package.json').version;
   const staging=build?path.join(build,'stage'):path.resolve(source,'../../work/desktop-package');
   const target=build?path.join(build,'ClaudeDesk-win32-x64'):path.resolve(source,'../ClaudeDesk-Windows/ClaudeDesk-win32-x64');
   const cli=packCli(source);console.log(cli.note);
-  const updater=buildUpdater();
+  const updater=testBuild?'':buildUpdater();
   // node-pty's native files have to sit outside app.asar to load; the CLI goes in resources/claude-code instead of the asar.
   // Checked against the checksums shipped in the electron package, so a cached Electron zip needs no download from GitHub.
-  const results=await packager({download:{checksums:require('electron/checksums.json')},dir:source,name:'ClaudeDesk',platform:'win32',arch:'x64',out:staging,overwrite:true,icon:path.join(source,'ui/icon.ico'),asar:{unpack:'**/node_modules/node-pty/**'},extraResource:[cli.dir],ignore:/^\/(?:test|scripts|node_modules\/@anthropic-ai\/claude-agent-sdk-win32-x64)(?:\/|$)/});
+  const cacheRoot=process.env.DESK_ELECTRON_CACHE&&path.resolve(process.env.DESK_ELECTRON_CACHE);
+  const results=await packager({download:{checksums:require('electron/checksums.json'),...(cacheRoot?{cacheRoot}:{})},dir:source,name:'ClaudeDesk',appVersion:version,platform:'win32',arch:'x64',out:staging,overwrite:true,icon:path.join(source,'ui/icon.ico'),asar:{unpack:'**/node_modules/node-pty/**'},extraResource:[cli.dir],ignore:/^\/(?:test|scripts|node_modules\/@anthropic-ai\/claude-agent-sdk-win32-x64)(?:\/|$)/});
   await fixExe(results[0]);
-  fs.copyFileSync(updater,path.join(results[0],UPDATER_EXE));
-  fs.writeFileSync(path.join(results[0],'claude-desk-version.json'),JSON.stringify({app:'ClaudeDesk',version:require('../package.json').version}));
-  if(process.argv.includes('--stage-only')){console.log('Staged application:',results[0]);return;}
+  if(updater)fs.copyFileSync(updater,path.join(results[0],UPDATER_EXE));
+  if(testBuild)fs.writeFileSync(path.join(results[0],'resources','claude-desk-test'), '');
+  fs.writeFileSync(path.join(results[0],'claude-desk-version.json'),JSON.stringify({app:'ClaudeDesk',version}));
+  if(stageOnly){console.log('Staged application:',results[0]);return;}
   fs.mkdirSync(target,{recursive:true});
   // Don't delete the installed resources before copying: Windows may reject the
   // running exe, and a failed build must not leave that installation incomplete.

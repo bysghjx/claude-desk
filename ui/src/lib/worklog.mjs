@@ -45,7 +45,13 @@ function codexCommand(input){
 }
 const todoList=items=>(Array.isArray(items)?items:[]).map(x=>({text:String(x.content||x.step||x.activeForm||''),status:x.status==='completed'?'done':x.status==='in_progress'?'active':'pending'}));
 // Claude Code and imported Codex tools map to one short verb + target row.
+const toolViews = new WeakMap();
 export function toolView(tool){
+  if (tool?.rev == null) return describeTool(tool);
+  if (!toolViews.has(tool)) toolViews.set(tool, describeTool(tool));
+  return toolViews.get(tool);
+}
+function describeTool(tool){
   const name=String(tool?.name||''),input=tool?.input&&typeof tool.input==='object'?tool.input:{};
   const view=(kind,verb,target='',extra={})=>({kind,verb,target:String(target||''),files:[],...extra});
   const fileDiff=(path,before,after)=>({path,...lineDiff(before,after)});
@@ -180,8 +186,15 @@ function diffHtml(diff,escape,limit=400){
 }
 // One tool call as {className, summary, body}; the caller keeps the <details>
 // element so its open state survives updates.
-export function stepParts(tool,{escape,cwd}){
-  const view=toolView(tool),added=view.files.reduce((n,f)=>n+(f.added||0),0),removed=view.files.reduce((n,f)=>n+(f.removed||0),0);
+export function stepParts(tool,{escape,cwd,includeBody=true}){
+  const view=toolView(tool),state=STATE_LABELS[tool.status]||'';
+  const icon=STEP_ICONS[tool.name==='view_image'?'image':view.kind]||STEP_ICONS.other;
+  const row={
+    className:`step step-${view.kind} ${tool.status||''}`,
+    summary:`<span class="step-icon" aria-hidden="true"><svg viewBox="0 0 18 18">${icon}</svg></span><span class="step-label">${escape(stepLabel(tool,view))}</span>${state?`<span class="step-state">${state}</span>`:''}`
+  };
+  if(!includeBody)return row;
+  const added=view.files.reduce((n,f)=>n+(f.added||0),0),removed=view.files.reduce((n,f)=>n+(f.removed||0),0);
   const target=view.kind==='edit'||view.kind==='read'?view.files.length>1?view.target:relativePath(view.target,cwd):view.target;
   const output=tool.output?`<pre class="step-output">${escape(String(tool.output).slice(-20000))}</pre>`:'';
   let body='';
@@ -189,14 +202,8 @@ export function stepParts(tool,{escape,cwd}){
   else if(view.kind==='edit')body=view.files.map(f=>`<div class="step-file"><span>${escape(relativePath(f.path,cwd))}</span>${deltaHtml(f.added,f.removed)}</div>${diffHtml(f,escape)}`).join('')+(tool.status==='error'?output:'');
   else if(view.todos)body=`<ul class="step-todos">${view.todos.map(t=>`<li class="${t.status}">${escape(t.text)}</li>`).join('')}</ul>`;
   else body=`${Object.keys(tool.input||{}).length?`<pre class="step-input">${escape(JSON.stringify(tool.input,null,2))}</pre>`:''}${view.plan?`<pre class="step-output">${escape(view.plan)}</pre>`:''}${output}`;
-  const state=STATE_LABELS[tool.status]||'';
-  const icon=STEP_ICONS[tool.name==='view_image'?'image':view.kind]||STEP_ICONS.other;
   const detailHead=`<div class="step-detail-head"><span>${escape(view.verb)}</span>${target&&view.kind!=='command'?`<code>${escape(target)}</code>`:''}${deltaHtml(added,removed)}</div>`;
-  return{
-    className:`step step-${view.kind} ${tool.status||''}`,
-    summary:`<span class="step-icon" aria-hidden="true"><svg viewBox="0 0 18 18">${icon}</svg></span><span class="step-label">${escape(stepLabel(tool,view))}</span>${state?`<span class="step-state">${state}</span>`:''}`,
-    body:detailHead+(body||'<p class="step-empty">没有更多信息</p>')
-  };
+  return{...row,body:detailHead+(body||'<p class="step-empty">没有更多信息</p>')};
 }
 // The sub-agent an Agent / Task step started, when Claude Desk recorded one.
 export function agentOf(turn,tool){

@@ -22,23 +22,28 @@ const {Worktrees}=require('./worktree.cjs');
 const {Terminals}=require('./terminal.cjs');
 const {DeskTray,shouldShowTrayHint}=require('./tray.cjs');
 const {NotificationSounds}=require('./notification-sounds.cjs');
-const {Providers}=require('./providers.cjs');
+const {Providers,parseModelCatalog}=require('./providers.cjs');
 const {CursorCompatProxy}=require('./cursor-compat.cjs');
 const {OpenAICompatProxy}=require('./openai-compat.cjs');
-const {GitHubUpdates,RELEASES}=require('./github-updates.cjs');
+const {GitHubUpdates,RELEASES,REPOSITORY}=require('./github-updates.cjs');
+const {createBugDiagnostics,createDetailedDiagnostics,recentStalls,bugDiagnosticsText,sessionSnapshot,reportSessions,reportTranscript,bugReportZip}=require('./bug-report.cjs');
 const {createUpdateFetch}=require('./update-network.cjs');
+const {createSystemProxy,claudeProxyEnv}=require('./system-proxy.cjs');
 const {mergeUpdateScan}=require('./updates.cjs');
 const {attachContextMenu}=require('./context-menu.cjs');
 const {startStallLog}=require('./stall-log.cjs');
 const {randomUUID}=require('node:crypto');
 const exec = promisify(execFile);
 let win, engine, extensions, agentWindows, terminals, tray, providers, cursorProxy, openaiProxy, quitting = false;
-app.setName('Claude Desk');
+const testBuild=app.isPackaged&&fs.existsSync(path.join(process.resourcesPath,'claude-desk-test'));
+const appName=testBuild?'Claude Desk 测试版':'Claude Desk';
+const updateInstallable=app.isPackaged&&!testBuild;
+app.setName(appName);
 // Windows shows toasts only for an app id that a Start menu shortcut carries.
-const APP_ID='com.claudedesk.app';
+const APP_ID=testBuild?'com.claudedesk.app.test':'com.claudedesk.app';
 if(process.platform==='win32')app.setAppUserModelId(APP_ID);
 const appData=app.getPath('appData');
-const stableRoot=path.join(os.homedir(),'.claude-desk');
+const stableRoot=testBuild?path.join(path.dirname(process.execPath),'test-profile'):path.join(os.homedir(),'.claude-desk');
 app.setPath('userData',path.join(stableRoot,'shell'));
 const dataRoot=(!app.isPackaged&&process.env.CLAUDE_DESK_DATA_DIR)||path.join(stableRoot,'data');
 const attachmentRoot=path.join(dataRoot,'attachments');
@@ -57,11 +62,17 @@ async function serveApp(request){
 const primaryInstance=app.requestSingleInstanceLock();
 if (!primaryInstance) app.quit();
 // 卡顿记录: ~/.claude-desk/logs/stalls.log names what the main process was doing when it stopped responding.
-const stalls=primaryInstance?startStallLog(path.join(stableRoot,'logs','stalls.log')):null;
+const stallFile=path.join(stableRoot,'logs','stalls.log');
+const stalls=primaryInstance?startStallLog(stallFile):null;
+const bugDiagnostics=createBugDiagnostics();
+const detailedDiagnostics=createDetailedDiagnostics({file:primaryInstance?path.join(stableRoot,'logs','diagnostics.jsonl'):null});
+process.on('uncaughtExceptionMonitor',(error,origin)=>{
+  detailedDiagnostics.record('main_exception',{text:`${origin}\n${error?.stack||error}`});
+});
 app.on('second-instance', () => { win?.show(); win?.focus(); });
 
 function ensureStartMenuShortcut(){
-  if(process.platform!=='win32'||!app.isPackaged)return;
+  if(process.platform!=='win32'||!updateInstallable)return;
   const link=path.join(appData,'Microsoft/Windows/Start Menu/Programs/Claude Desk.lnk');
   let current=null;try{current=shell.readShortcutLink(link);}catch{}
   if(current?.appUserModelId===APP_ID&&path.resolve(current.target)===path.resolve(process.execPath))return;
@@ -91,13 +102,18 @@ function showNotice(notice,{force=false}={}){
 // Claude Code: the user's own install first; the copy inside Claude Desk only once it was unpacked.
 // While developing, the uncompressed copy from the Agent SDK stands in for the packed one.
 const devCli=()=>{try{return path.join(path.dirname(require.resolve('@anthropic-ai/claude-agent-sdk-win32-x64/package.json')),'claude.exe');}catch{return'';}};
-const cli=new ClaudeCli({home:os.homedir(),root:stableRoot,bundleDir:app.isPackaged?path.join(process.resourcesPath,'claude-code'):'',devExe:app.isPackaged?'':devCli()});
+const systemProxy=createSystemProxy(session);
+const usesSystemProxy=()=>engine?.store.state.settings.useSystemProxy===true;
+const appFetch=(url,options)=>usesSystemProxy()?systemProxy.fetch(url,options):fetch(url,options);
+const cli=new ClaudeCli({home:os.homedir(),root:stableRoot,bundleDir:app.isPackaged?path.join(process.resourcesPath,'claude-code'):'',devExe:app.isPackaged?'':devCli(),fetch:appFetch});
+function claudeEnv(file = path.join(os.homedir(), '.claude/settings.json')) {
+  try { return JSON.parse(fs.readFileSync(file,'utf8')).env || {}; } catch { return {}; }
+}
 function findCli() { return cli.find()?.file || ''; }
 function providerInfo() {
   const custom = providers?.list().providers.find(p => p.id === providers.activeId());
   if (custom) { let host; try { host = new URL(custom.baseUrl).host; } catch { host = custom.baseUrl; } return { host, custom: custom.name, configured: true, cliPath: findCli(), cliBundled: cli.find()?.source === 'bundled', configPath: path.join(os.homedir(), '.claude/settings.json'), dataRoot }; }
-  let cfg = {}; try { cfg = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude/settings.json'), 'utf8')); } catch {}
-  const env = cfg.env || {};
+  const env = claudeEnv();
   const base = process.env.ANTHROPIC_BASE_URL || env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com';
   let host; try { host = new URL(base).host; } catch { host = '地址格式错误'; }
   return { host, configured: Boolean(process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY), cliPath: findCli(), cliBundled: cli.find()?.source === 'bundled', configPath: path.join(os.homedir(), '.claude/settings.json'), dataRoot };
@@ -176,7 +192,7 @@ if(primaryInstance)app.whenReady().then(async () => {
   nativeTheme.on('updated',()=>{for(const w of BrowserWindow.getAllWindows())if(!w.isDestroyed()){if(w===win)applyMaterial(w);else w.setBackgroundColor(windowBackground());}});
   const { query, startup, createSdkMcpServer, tool } = await import('@anthropic-ai/claude-agent-sdk');
   const updater=new Updater({installDir:path.dirname(process.execPath),version:app.getVersion(),tempRoot:path.join(dataRoot,'updates')});
-  const updateFailure=updater.cleanup();
+  const updateFailure=testBuild?'':updater.cleanup();
   // Update packages are looked for where people usually leave a download: Downloads, the desktop,
   // and the folder Claude Desk runs from or the one holding it.
   const updateDirs=()=>{const install=path.dirname(process.execPath);return [{label:'下载',path:app.getPath('downloads')},{label:'桌面',path:app.getPath('desktop')},{label:'Claude Desk 所在文件夹',path:install},{label:'它的上一级文件夹',path:path.dirname(install)}];};
@@ -187,15 +203,26 @@ if(primaryInstance)app.whenReady().then(async () => {
   const preview=new BrowserPreview({nativeImage,send:event=>{if(win&&!win.isDestroyed())win.webContents.send('preview:event',event);}});const { z } = require('zod');
   const projectRoot=app.isPackaged?path.resolve(path.dirname(process.execPath),'../../..'):path.resolve(__dirname,'../..');
   const shadowRoot=path.join(os.homedir(),'AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Roaming');
-  const legacy=[path.join(dataRoot,'bootstrap.json'),path.join(appData,'ClaudeDesk/data/workspace.json'),path.join(shadowRoot,'ClaudeDesk/data/workspace.json'),path.join(appData,'Claude Desk/data/workspace.json'),path.join(appData,'claude-desk/data/workspace.json'),path.join(projectRoot,'work/claude-desk-ui/workspace.json'),path.join(projectRoot,'work/claude-desk-v2-qa/workspace.json')];
+  const legacy=testBuild?[]:[path.join(dataRoot,'bootstrap.json'),path.join(appData,'ClaudeDesk/data/workspace.json'),path.join(shadowRoot,'ClaudeDesk/data/workspace.json'),path.join(appData,'Claude Desk/data/workspace.json'),path.join(appData,'claude-desk/data/workspace.json'),path.join(projectRoot,'work/claude-desk-ui/workspace.json'),path.join(projectRoot,'work/claude-desk-v2-qa/workspace.json')];
   engine = new Engine({ query, startup, store: new DatabaseStore(dataRoot,legacy), cliPath: findCli(), attachmentRoot, chatRoot: path.join(dataRoot,'chats'), deskServer: deskServerFactory({ createSdkMcpServer, tool, z, preview }) });
-  const githubUpdates=new GitHubUpdates({version:app.getVersion(),downloadDir:path.join(dataRoot,'update-downloads'),fetch:createUpdateFetch(session),network:engine.store.state.settings});
-  cursorProxy=new CursorCompatProxy();
-  openaiProxy=new OpenAICompatProxy();
+  const updateFetch=createUpdateFetch(session);
+  const githubUpdates=new GitHubUpdates({version:app.getVersion(),downloadDir:path.join(dataRoot,'update-downloads'),fetch:(url,options,proxy)=>proxy||!usesSystemProxy()?updateFetch(url,options,proxy):systemProxy.fetch(url,options),network:engine.store.state.settings});
+  cursorProxy=new CursorCompatProxy({fetch:appFetch});
+  openaiProxy=new OpenAICompatProxy({fetch:appFetch,trace:detailedDiagnostics.record});
   if(engine.store.state.settings.providers?.some(p=>p.cursorCompat))await cursorProxy.start();
   if(engine.store.state.settings.providers?.some(p=>p.format==='openai'||p.format==='openai-responses'))await openaiProxy.start();
-  providers=new Providers({store:engine.store,safeStorage,cursorProxy,openaiProxy});
-  engine.providerOptions=()=>providers.options();
+  providers=new Providers({store:engine.store,safeStorage,cursorProxy,openaiProxy,fetch:appFetch});
+  engine.modelForRun=(model,provider)=>providers.modelForRun(model,provider?.id||'');
+  engine.providerOptions=t=>{
+    const provider={...providers.options(t.id),id:providers.activeId(),diagnosticProxy:usesSystemProxy()};
+    // The compatibility bridges already bypass proxies on the CLI-to-loopback hop.
+    // Their upstream requests use appFetch.
+    if(!provider.diagnosticProxy||provider.env?.NO_PROXY)return provider;
+    const env={...process.env,...claudeEnv(),
+      ...claudeEnv(path.join(t.cwd,'.claude/settings.json')),...claudeEnv(path.join(t.cwd,'.claude/settings.local.json')),...provider?.env};
+    return claudeProxyEnv(systemProxy,env.ANTHROPIC_BASE_URL||'https://api.anthropic.com',env).then(proxy=>
+      proxy&&usesSystemProxy()?{...provider,key:JSON.stringify([provider?.key,proxy.HTTPS_PROXY,proxy.NO_PROXY]),env:{...provider?.env,...proxy}}:provider);
+  };
   const keepAwake=new KeepAwake(powerSaveBlocker);
   const updateAwake=()=>keepAwake.update(engine.store.state.settings.keepAwake!==false&&engine.store.state.threads.some(x=>ACTIVE.has(x.status)));
   applyTheme(engine.store.state.settings.theme);
@@ -210,6 +237,8 @@ if(primaryInstance)app.whenReady().then(async () => {
   const legacyLibrary=legacy.map(file=>path.join(path.dirname(file),'extensions')).find(folder=>fs.existsSync(folder));
   if(legacyLibrary&&!fs.existsSync(path.join(dataRoot,'extensions')))fs.cpSync(legacyLibrary,path.join(dataRoot,'extensions'),{recursive:true,force:false});
   engine.on('storage-error',message=>{if(!win?.isDestroyed())win?.webContents.send('storage:error',message);});
+  engine.on('diagnostic',bugDiagnostics.record);
+  engine.on('trace',detailedDiagnostics.record);
   engine.store.save();
   agentWindows=new AgentWindows({BrowserWindow,ipcMain,engine,mainWindow:()=>win,clipboard});
   // Only turns whose revision changed since the last send cross the IPC boundary;
@@ -225,7 +254,7 @@ if(primaryInstance)app.whenReady().then(async () => {
   engine.on('thread', t => { if(!win?.isDestroyed()) win?.webContents.send('thread:update', forRenderer(t)); agentWindows.refresh(t.id); for(const notice of notifications.update(t))showNotice(notice); });
   handle('thread:get', id => { sentRevs.delete(id); return threadOut(id); });
   handle('agent:open',(threadId,agentId)=>agentWindows.open(threadId,agentId));
-  handle('state', () => {const snapshot=engine.snapshot();sentRevs.clear();for(const t of snapshot.threads)sentRevs.set(t.id,new Map(t.turns.map(turn=>[turn.id,turn.rev])));delete snapshot.usageLog;delete snapshot.settings.providers;return({ ...snapshot, providers: providers.list(), material: materialOf(), materialSupported, provider: providerInfo(), version: app.getVersion(), updateFailure, updateInstalled: updater.installed, updatePackageRemoved, recovery:{fromBackup:engine.store.recovered,merged:engine.store.recoveredCount||0} });});
+  handle('state', () => {const snapshot=engine.snapshot();sentRevs.clear();for(const t of snapshot.threads)sentRevs.set(t.id,new Map(t.turns.map(turn=>[turn.id,turn.rev])));delete snapshot.usageLog;delete snapshot.settings.providers;return({ ...snapshot, providers: providers.list(), material: materialOf(), materialSupported, provider: providerInfo(), version: app.getVersion(), testBuild, updateFailure, updateInstalled: updater.installed, updatePackageRemoved, recovery:{fromBackup:engine.store.recovered,merged:engine.store.recoveredCount||0} });});
   const extensionCwd=id=>id?project(id).path:undefined;
   async function extensionList(id,refresh=false){
     const cwd=extensionCwd(id);let catalog={installed:[],available:[]},warning='';
@@ -331,6 +360,7 @@ if(primaryInstance)app.whenReady().then(async () => {
   });
   handle('thread:stop', id => engine.stop(id));
   handle('thread:delete',async id=>{const {worktree:wt,cwd}=engine.thread(id);const result=await engine.deleteThread(id);
+    if(result)openaiProxy.releaseThread(id);
     // A chat's own folder goes with it.
     if(result&&engine.isChatFolder(cwd)){terminals.closeIn(cwd);fs.rmSync(cwd,{recursive:true,force:true,maxRetries:4,retryDelay:250});}
     // A clean worktree goes with the conversation; one with uncommitted work stays on disk.
@@ -380,31 +410,89 @@ if(primaryInstance)app.whenReady().then(async () => {
     if(typeof value.closeToTray === 'boolean') settings.closeToTray = value.closeToTray;
     if(typeof value.agentProgress === 'boolean') settings.agentProgress = value.agentProgress;
     if(typeof value.autoUpdate === 'boolean') settings.autoUpdate = value.autoUpdate;
+    if(typeof value.useSystemProxy === 'boolean' && settings.useSystemProxy !== value.useSystemProxy){
+      settings.useSystemProxy = value.useSystemProxy;
+      githubUpdates.invalidate();
+    }
     if(['local','worktree'].includes(value.location)) settings.location = value.location;
     if(['','orange','blue','green','purple','pink','yellow'].includes(value.accent)) settings.accent = value.accent;
     engine.store.save(); return settings;
   });
   handle('notify:test',kind=>showNotice({kind:kind==='done'?'done':'question',title:kind==='done'?'任务完成提示音':'需要你处理的提示音',body:'这是轻柔提示音试听。任务完成与提问、审批使用不同的声音。'},{force:true}));
   // 服务商: saved encrypted; the window only ever sees names, addresses and models.
-  const providerResult=()=>({...providers.list(),provider:providerInfo()});
+  const providerResult=()=>({...providers.list(),provider:providerInfo(),modelLimits:providers.settings.modelLimits});
   handle('providers:save',async input=>{if(input?.format==='openai'||input?.format==='openai-responses')await openaiProxy.start();else if(input?.cursorCompat===true)await cursorProxy.start();const id=providers.save(input&&typeof input==='object'?input:{});return{...providerResult(),id};});
   handle('providers:remove',id=>{providers.remove(String(id));return providerResult();});
   handle('providers:activate',id=>{providers.setActive(id?String(id):'');return providerResult();});
   handle('providers:test',input=>providers.models(input&&typeof input==='object'?input:{}));
+  handle('models:visibility',input=>providers.setModelVisibility(input));
+  handle('models:long-context',input=>providers.setLongContext(input));
+  const reportThread=id=>typeof id==='string'?engine.store.state.threads.find(item=>item.id===id):null;
+  handle('bug-report:sessions',id=>reportSessions(engine.store.state.threads,id));
+  handle('bug-report:collect',async(id,turnId)=>{
+    const thread=reportThread(id), turn=thread?.turns.find(item=>item.id===turnId);
+    const incident=turn && ['error','interrupted'].includes(turn.status)?turn:null;
+    const found=cli.find();
+    const [cliVersion,stallEntries]=await Promise.all([
+      found ? cli.runner(found.file,['--version'],2500) : '',
+      recentStalls(stallFile)
+    ]);
+    const active=providers.all.find(p=>p.id===providers.activeId());
+    const diagnostics=bugDiagnosticsText({
+      appVersion:app.getVersion(),testBuild,electronVersion:process.versions.electron,
+      sdkVersion:require('./package.json').dependencies['@anthropic-ai/claude-agent-sdk'],
+      osVersion:os.release(),arch:process.arch,cliVersion,provider:active?.cursorCompat?'cursor':active?.format,
+      systemProxy:usesSystemProxy(),thread,selectedTurn:turn,events:incident?[]:bugDiagnostics.eventsFor(thread?.id),stalls:stallEntries
+    });
+    return {diagnostics,timeline:detailedDiagnostics.snapshot(thread?.id??null,incident),
+      session:sessionSnapshot(thread,turn),evidence:detailedDiagnostics.evidenceFor(thread?.id??null,incident)};
+  });
+  handle('bug-report:transcript',id=>reportTranscript(reportThread(id),text=>engine.redact(text)));
+  handle('bug-report:trace:renderer',(event,metrics)=>{
+    if(event==='wheel_scroll'||event==='slow_turn_render')detailedDiagnostics.record(event,metrics);
+  });
+  handle('bug-report:renderer-error',(id,text)=>{
+    if(typeof text==='string')detailedDiagnostics.record('renderer_exception',{threadId:reportThread(id)?.id,text});
+  });
+  handle('bug-report:save',async report=>{
+    const archive=bugReportZip(report);
+    const date=new Date().toISOString().slice(0,10);
+    const result=await dialog.showSaveDialog(win,{title:'导出 Bug 回报 ZIP',defaultPath:`ClaudeDesk-Bug-${date}.zip`,filters:[{name:'ZIP 压缩包',extensions:['zip']}]});
+    if(result.canceled||!result.filePath)return false;
+    await fs.promises.writeFile(result.filePath,archive);
+    return true;
+  });
+  handle('bug-report:github',()=>shell.openExternal(REPOSITORY+'/issues/new'));
+  let modelFetchRevision=0;
   handle('models', async () => {
-    const custom = providers.activeId() && providers.all.find(p => p.id === providers.activeId());
+    const revision=++modelFetchRevision, active=providers.activeId();
+    const custom = providers.all.find(p => p.id === active);
+    const saveModels=(models,limits)=>{
+      if(revision===modelFetchRevision&&providers.activeId()===active&&providers.all.find(p=>p.id===active)===custom){
+        engine.store.state.availableModels=models;
+        providers.settings.modelLimits={...providers.settings.modelLimits,[active]:limits};
+        engine.store.save();
+      }
+      return {models,limits};
+    };
     if (custom) {
-      let fetched = []; try { fetched = await providers.models({ id: custom.id }); } catch (e) { if (!custom.models.length) throw e; }
-      const models = [...new Set([...custom.models, ...fetched])]; engine.store.state.availableModels = models; engine.store.save(); return models;
+      let fetched;
+      try { fetched = await providers.modelCatalog({id:custom.id}); }
+      catch (e) {
+        if (!custom.models.length) throw e;
+        return saveModels(custom.models,providers.settings.modelLimits?.[active]||{});
+      }
+      return saveModels([...new Set([...custom.models,...fetched.models])],fetched.limits);
     }
-    let cfg = {}; try { cfg = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude/settings.json'), 'utf8')); } catch {} const env = cfg.env || {};
+    const env = claudeEnv();
     const base = process.env.ANTHROPIC_BASE_URL || env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com';
     const token = process.env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_AUTH_TOKEN;
     const key = process.env.ANTHROPIC_API_KEY || env.ANTHROPIC_API_KEY;
     if (!token && !key) throw Error('Claude Code 自己的配置里没有 API 密钥（用账号登录时读不到模型列表）');
-    const response = await fetch(base.replace(/\/+$/, '') + '/v1/models', { signal: AbortSignal.timeout(15000), headers: token ? { Authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01' } : { 'x-api-key': key || '', 'anthropic-version': '2023-06-01' } });
+    const response = await appFetch(base.replace(/\/+$/, '') + '/v1/models', { signal: AbortSignal.timeout(15000), headers: token ? { Authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01' } : { 'x-api-key': key || '', 'anthropic-version': '2023-06-01' } });
     if(!response.ok) throw Error('读取模型列表失败：HTTP ' + response.status);
-    const json = await response.json();const models=(json.data || []).map(x => x.id).filter(x => typeof x === 'string' && x.length < 150);engine.store.state.availableModels=models;engine.store.save();return models;
+    const {models,limits}=parseModelCatalog(await response.json());
+    return saveModels(models,limits);
   });
   handle('project:changes', id => review.changes(folder(id)));
   handle('project:diff', async (id, relative) => {
@@ -445,29 +533,32 @@ if(primaryInstance)app.whenReady().then(async () => {
   handle('project:open', id => shell.openPath(folder(id)));
   handle('config:open', () => shell.openPath(providerInfo().configPath));
   // Update packages replace files next to ClaudeDesk.exe, so only the packaged app installs them.
-  handle('update:pick', async () => { if (!app.isPackaged) throw Error('开发版不能安装更新包'); const r = await dialog.showOpenDialog(win, { title: '选择 Claude Desk 更新包', filters: [{ name: '更新包', extensions: ['zip'] }], properties: ['openFile'] }); return r.canceled ? null : updater.stage(r.filePaths[0]); });
+  const requireUpdateInstaller=()=>{if(!updateInstallable)throw Error(testBuild?'测试版已停用更新':'开发版不能安装更新包');};
+  handle('update:pick', async () => { requireUpdateInstaller(); const r = await dialog.showOpenDialog(win, { title: '选择 Claude Desk 更新包', filters: [{ name: '更新包', extensions: ['zip'] }], properties: ['openFile'] }); return r.canceled ? null : updater.stage(r.filePaths[0]); });
   // Only packages found by updateDirs (above) can be installed by path.
   let foundUpdates=new Map();
   handle('update:settings',async value=>{
+    if(testBuild)throw Error('测试版已停用更新');
     const settings=await githubUpdates.configure(value);
     Object.assign(engine.store.state.settings,settings);engine.store.save();
     foundUpdates.clear();return settings;
   });
   handle('update:scan', async force => {
+    if(testBuild)return {testBuild,ready:[],other:[],dirs:[],version:app.getVersion(),installable:false};
     const dirs=updateDirs(),local=findUpdates(dirs.map(d=>d.path),app.getVersion()),online=await githubUpdates.check(force===true);
     const result=mergeUpdateScan(local,online);
     foundUpdates=new Map(result.ready.map(u=>[u.file,u]));
-    return { ...result, online, dirs, version: app.getVersion(), installable: app.isPackaged };
+    return { ...result, online, dirs, version: app.getVersion(), installable: updateInstallable };
   });
   handle('update:stage', async file => {
-    if (!app.isPackaged) throw Error('开发版不能安装更新包');
+    requireUpdateInstaller();
     const update=foundUpdates.get(file);if(!update)throw Error('找不到这个更新包，请重新检查');
     const zip=update.source==='github'?await githubUpdates.download(update,event=>{if(win&&!win.isDestroyed())win.webContents.send('update:progress',event);}):file;
     return updater.stage(zip,{fullManifest:update.full?await githubUpdates.fullManifest(update):null});
   });
   handle('update:reveal', file => { const update=foundUpdates.get(file);if(update?.source==='github')return shell.openExternal(RELEASES);if(update)shell.showItemInFolder(file); });
   handle('update:releases',()=>shell.openExternal(RELEASES));
-  handle('update:apply', async () => { await updater.apply(); setTimeout(() => app.quit(), 200); return true; });
+  handle('update:apply', async () => { requireUpdateInstaller(); await updater.apply(); setTimeout(() => app.quit(), 200); return true; });
   // A console window running Claude Code, for logging in (/login) when it was never set up on this computer.
   handle('cli:open', () => { const cli = findCli(); if (!cli) throw Error('没有找到 Claude Code'); spawn('cmd.exe', ['/d', '/s', '/c', `start "Claude Code" "${cli}"`], { cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide:true, windowsVerbatimArguments: true }).unref(); return true; });
   handle('data:open',()=>shell.openPath(dataRoot));
@@ -493,7 +584,7 @@ if(primaryInstance)app.whenReady().then(async () => {
   });
   handle('window', action => { if(action === 'min') win.minimize(); if(action === 'max') win.isMaximized()?win.unmaximize():win.maximize(); if(action === 'close') win.close(); });
   const icon = nativeImage.createFromPath(path.join(__dirname,'ui/icon.png'));
-  win = new BrowserWindow({ width: 1480, height: 970, minWidth: 640, minHeight: 480, title: 'Claude Desk', backgroundColor:materialOf()==='none'?windowBackground():'#00000000', ...(materialOf()!=='none'?{backgroundMaterial:materialOf()}:{}), autoHideMenuBar:true, icon, titleBarStyle:'hidden', webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webviewTag:true} });
+  win = new BrowserWindow({ width: 1480, height: 970, minWidth: 640, minHeight: 480, title: appName, backgroundColor:materialOf()==='none'?windowBackground():'#00000000', ...(materialOf()!=='none'?{backgroundMaterial:materialOf()}:{}), autoHideMenuBar:true, icon, titleBarStyle:'hidden', webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webviewTag:true} });
   // Pages in the 浏览器 panel: no preload or Node, http(s) only, no permissions, links that open a window load in place.
   win.webContents.on('will-attach-webview',(event,prefs,params)=>{delete prefs.preload;Object.assign(prefs,{nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true});if(!PAGE_URL.test(params.src||'about:blank'))event.preventDefault();});
   win.webContents.on('did-attach-webview',(_event,contents)=>{contents.setWindowOpenHandler(({url})=>{if(PAGE_URL.test(url))contents.loadURL(url);return{action:'deny'};});contents.on('will-navigate',(e,url)=>{if(!PAGE_URL.test(url))e.preventDefault();});contents.session.setPermissionRequestHandler((_wc,_permission,cb)=>cb(false));});
@@ -521,12 +612,26 @@ if(primaryInstance)app.whenReady().then(async () => {
   win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
   win.webContents.on('will-navigate', e => e.preventDefault());
   win.webContents.session.setPermissionRequestHandler((_wc,_permission,cb) => cb(false));
-  win.webContents.on('render-process-gone', (_event,details) => { console.error('Renderer exited',details.reason); });
+  win.webContents.on('console-message',event=>{
+    if(event.level==='error' && event.frame===win.webContents.mainFrame && event.sourceId?.startsWith('app://desk/')){
+      detailedDiagnostics.record('renderer_exception',{text:`${event.message}\n${event.sourceId}:${event.lineNumber}`});
+    }
+  });
+  win.webContents.on('render-process-gone', (_event,details) => {
+    bugDiagnostics.record({source:'renderer-exit'});
+    detailedDiagnostics.record('renderer_exit',{text:`${details.reason} · exitCode ${details.exitCode}`});
+    void detailedDiagnostics.flush();
+    console.error('Renderer exited',details.reason);
+  });
   win.loadURL('app://desk/ui/index.html');
   if(process.env.CLAUDE_DESK_SCREENSHOT) {
     win.webContents.once('did-finish-load', () => setTimeout(async () => { try { const img=await win.webContents.capturePage(); fs.writeFileSync(process.env.CLAUDE_DESK_SCREENSHOT,img.toPNG()); } catch(e) {console.error(e.message);} },2500));
   }
   app.on('activate',()=>{win?.show();});
-}).catch(e=>{dialog.showErrorBox('Claude Desk 启动失败',e.message); app.quit();});
-app.on('before-quit', e => { terminals?.closeAll(); tray?.destroy();notificationSounds.close();closeSearchWorker(); if(quitting || !engine) return; e.preventDefault(); quitting=true; engine.shutdown().then(()=>engine.store.flush?.()).finally(()=>{cursorProxy?.close();openaiProxy?.close();engine.store.close?.();app.quit();}); });
+}).catch(e=>{
+  detailedDiagnostics.record('main_exception',{text:e?.stack||String(e)});
+  dialog.showErrorBox('Claude Desk 启动失败',e.message);
+  app.quit();
+});
+app.on('before-quit', e => { terminals?.closeAll(); tray?.destroy();notificationSounds.close();closeSearchWorker(); if(quitting || !engine) return; e.preventDefault(); quitting=true; engine.shutdown().then(()=>Promise.all([engine.store.flush?.(),detailedDiagnostics.flush()])).finally(()=>{cursorProxy?.close();openaiProxy?.close();engine.store.close?.();app.quit();}); });
 app.on('window-all-closed',()=>app.quit());

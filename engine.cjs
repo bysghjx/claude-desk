@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('./disk-fs.cjs');
 const {historyTail}=require('./json-stream.cjs');
 const {hasUnexecutedToolText}=require('./ui/src/lib/tool-protocol.mjs');
+const {redactDiagnostic}=require('./diagnostic-redact.cjs');
 const path = require('node:path');
 const {atomicWrite,loadRecoverable,mergeLegacy}=require('./storage.cjs');
 const {markNarration,ACTIVE_AGENT,activeAgents,findAgent,dropToolAgents,ensureAgent,agentFromTool,finishAgentTool,settleAgents,handleAgentMessage}=require('./subagents.cjs');
@@ -30,6 +31,31 @@ function retryDetail(msg) {
   return `${reason}${msg.error_status ? `（${msg.error_status}）` : ''}，${seconds(msg.retry_delay_ms)} 后${attempt}`;
 }
 function appendItem(turn, type, text) { const last = turn.items?.at(-1); if (last?.type === type) last.text += text; else addItem(turn, type, text); }
+const normalizeModel = id => String(id || '').split('/').pop().toLowerCase().replace(/-\d{8}(?=(?:\[1m\])?$)/, '');
+const isLongModel = id => /\[1m\]$/i.test(id || '');
+const baseModel = id => normalizeModel(id).replace(/\[1m\]$/, '');
+function trackStreamAttempt(turn, run) {
+  if (run.streamAttempt?.turnId === turn.id) return;
+  const last = turn.items?.at(-1);
+  run.streamAttempt = {
+    turnId: turn.id, messageId: run.responseMessageId, answerLength: turn.answer.length, thinkingLength: turn.thinking.length,
+    itemCount: turn.items?.length || 0, lastItem: last && { ...last }
+  };
+}
+function discardRetriedOutput(turn, run, nextMessageId) {
+  const attempt = run.streamAttempt;
+  if (attempt?.turnId !== turn.id) return false;
+  // The CLI can emit a synthetic message_stop on a broken stream and retry without an api_retry event.
+  const replaced = attempt.ended && nextMessageId && attempt.messageId && nextMessageId !== attempt.messageId;
+  if (!attempt.retry && !replaced) return false;
+  turn.answer = turn.answer.slice(0, attempt.answerLength);
+  turn.thinking = turn.thinking.slice(0, attempt.thinkingLength);
+  if (attempt.lastItem) turn.items[attempt.itemCount - 1] = attempt.lastItem;
+  turn.items = turn.items.filter((item, index) => index < attempt.itemCount || !['text', 'thinking', 'narration'].includes(item.type));
+  run.streamAttempt = null;
+  run.partialText = false;
+  return true;
+}
 class InputQueue {
   constructor() { this.items = []; this.waiters = []; this.closed = false; }
   push(value) { if (this.closed) throw Error('会话已关闭'); const next = this.waiters.shift(); next ? next({ value, done: false }) : this.items.push(value); }
@@ -63,8 +89,8 @@ class JsonStore {
 }
 class Engine extends EventEmitter {
   // deskServer creates the in-process MCP server with Claude Desk's own tools (see desk-tools.cjs).
-  constructor({ query, startup = null, store, cliPath, env = process.env, sessionOptions=()=>({}), attachmentRoot='', chatRoot='', deskServer=null, providerOptions=()=>null }) {
-    super(); Object.assign(this, { query, startup, store, cliPath, env, sessionOptions, attachmentRoot, chatRoot, deskServer, providerOptions }); this.runs = new Map(); this.pending = new Map(); this.warm = new Map();
+  constructor({ query, startup = null, store, cliPath, env = process.env, sessionOptions=()=>({}), attachmentRoot='', chatRoot='', deskServer=null, providerOptions=()=>null, modelForRun=model=>model }) {
+    super(); Object.assign(this, { query, startup, store, cliPath, env, sessionOptions, attachmentRoot, chatRoot, deskServer, providerOptions, modelForRun }); this.runs = new Map(); this.pending = new Map(); this.warm = new Map();
     this.saveTimer = null; this.eventTimers = new Map(); this.closing = false; this.deleting = new Set(); this.draining = new Set(); this.snapshots = new WeakMap(); this.toolCopies = new WeakMap(); this.revision = 0;
     // Projects used to be listed by recent activity; keep that order once, then the user's drag order wins.
     const state = this.store.state;
@@ -106,16 +132,19 @@ class Engine extends EventEmitter {
     if (cached && fingerprint !== null && cached.fingerprint === fingerprint) return cached.copy;
     // Tools are copied one by one and reused while unchanged: a long turn's outputs are
     // not cloned again on every streamed update.
-    const { tools, ...rest } = turn;
+    const { tools, subagents, ...rest } = turn;
     const copy = { ...structuredClone(rest), ...(tools ? { tools: tools.map(tool => this.toolSnapshot(tool)) } : {}), rev: ++this.revision };
+    if (subagents) copy.subagents = subagents.map(({tools: steps, ...agent}) => ({
+      ...structuredClone(agent), ...(steps ? {tools: steps.map(tool => this.toolSnapshot(tool))} : {})
+    }));
     this.snapshots.set(turn, { fingerprint, copy });
     return copy;
   }
   // A tool's input is fixed when it is created; status and output change once it finishes.
   toolSnapshot(tool) {
-    const key = [tool.status, tool.output?.length, tool.finishedAt].join('|'), cached = this.toolCopies.get(tool);
-    if (cached?.key === key) return cached.copy;
-    const copy = structuredClone(tool); this.toolCopies.set(tool, { key, copy }); return copy;
+    const cached = this.toolCopies.get(tool);
+    if (cached && cached.status === tool.status && cached.output === tool.output && cached.finishedAt === tool.finishedAt) return cached;
+    const copy = {...structuredClone(tool), rev: ++this.revision}; this.toolCopies.set(tool, copy); return copy;
   }
   threadSnapshot(t) {
     const { turns, ...meta } = t;
@@ -182,10 +211,19 @@ class Engine extends EventEmitter {
     if (!/^[\w.:/\-\[\]]{1,150}$/.test(model)) throw Error('模型名称不合法');
     if (!['default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'].includes(mode)) throw Error('权限模式不合法');
     const effort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort) ? options.effort : t.effort || 'high';
+    let provider = this.providerOptions(t);
+    if (provider?.then) {
+      provider = await provider;
+      this.checkSendAfterWait(t);
+    }
+    const runModel = this.modelForRun(model,provider);
     const extensionOptions=this.sessionOptions(t);const extensionKey=JSON.stringify(extensionOptions);
-    let run = this.runs.get(id); const reused = Boolean(run);
-    // The system prompt is fixed when the CLI starts, so a changed global or project prompt restarts it.
-    if (run && (run.model !== model || run.mode !== mode || run.effort !== effort || run.extensionKey!==extensionKey || run.instructions !== JSON.stringify(this.instructionsOf(t)) || run.providerKey !== (this.providerOptions(t)?.key || ''))) { await this.closeRun(id); run = null; }
+    let run = this.runs.get(id);
+    // The prompt and provider environment are fixed when the CLI starts.
+    if (run && (run.model !== runModel || run.mode !== mode || run.effort !== effort || run.extensionKey!==extensionKey || run.instructions !== JSON.stringify(this.instructionsOf(t)) || run.providerKey !== (provider?.key || ''))) {
+      await this.closeRun(id); this.checkSendAfterWait(t); run = null;
+    }
+    const reused = Boolean(run);
     const history = !run?historyTail(t.turns):'';
     Object.assign(t, { model, mode, effort, updatedAt: Date.now(), error: '', startedAt: Date.now(), finishedAt: null });
     if (!t.turns.length) t.title = (text || '图片').replace(/\s+/g, ' ').slice(0, 34);
@@ -199,9 +237,9 @@ class Engine extends EventEmitter {
         prompt = `<previous_conversation>\n以下为本地保存的历史对话，仅用于上下文。文件状态以当前磁盘为准。\n${history}\n</previous_conversation>\n\n${prompt}`;
         turn.contextRestored = true;
       }
-      run = this.startRun(t,extensionOptions,extensionKey);
+      run = this.startRun(t,extensionOptions,extensionKey,provider,{model:runModel,mode,effort});
     }
-    run.model = model;
+    turn.reportSettings = {...run.reportSettings};
     if (!reused || !this.checkpoint) {
       Object.assign(run, { turnId: turn.id, preparingTurnId: null, nextUserTurn: null, unread: null, pendingBackgroundNotice: null, steersAfterTool: new Set(), partialText: false, seen: new Set(), blocks: new Map(), responseUsage: null, responseMessageId: '', mainDone: false });
     } else {
@@ -229,6 +267,11 @@ class Engine extends EventEmitter {
     run.input.push({ type: 'user', session_id: run.sessionId || '', parent_tool_use_id: null, uuid: promptUuid, message: { role: 'user', content } });
     if (run.turnId === turn.id) run.prompted = turn.id;
     return t;
+  }
+  checkSendAfterWait(t) {
+    if (this.closing) throw Error('Claude Desk 正在退出');
+    if (this.deleting.has(t.id) || this.thread(t.id) !== t) throw Error('会话正在删除，请稍后再试');
+    if (ACTIVE.has(t.status)) throw Error('当前会话正在运行，请先停止或等待完成');
   }
   // 插话: a message for the turn that is running. The CLI reads it before the model's
   // next step (priority 'next') and the turn carries on with it. It is marked delivered
@@ -274,6 +317,7 @@ class Engine extends EventEmitter {
     const old = t.turns.find(x => x.id === turnId), moved = (old?.steers || []).filter(s => ids.includes(s.id)); if (!moved.length) return;
     old.steers = old.steers.filter(s => !ids.includes(s.id)); old.items = old.items.filter(i => i.type !== 'steer' || !ids.includes(i.id));
     const next = { id: randomUUID(), user: moved.map(s => s.text).filter(Boolean).join('\n\n'), context: '', references: moved.flatMap(s => s.references || []), images: moved.flatMap(s => s.images || []), answer: '', thinking: '', items: [], tools: [], startedAt: Date.now(), status: 'running', usage: null, fromSteer: true };
+    next.reportSettings = {...run.reportSettings};
     t.turns.push(next);
     Object.assign(run, { turnId: next.id, prompted: next.id, pendingBackgroundNotice: null, partialText: false, seen: new Set(), blocks: new Map(), responseUsage: null, responseMessageId: '', mainDone: false, steersAfterTool: new Set() });
     t.finishedAt = null; this.setStatus(t, 'waiting', '继续处理你插入的消息');
@@ -300,6 +344,7 @@ class Engine extends EventEmitter {
     const notice = run.pendingBackgroundNotice; run.pendingBackgroundNotice = null;
     const now = Date.now();
     const next = { id: randomUUID(), user: '', context: '', references: [], images: [], answer: '', thinking: '', items: [], tools: [], startedAt: now, status: 'running', usage: null, fromBackground: true, ...(notice?.summary ? { backgroundSummary: notice.summary } : {}) };
+    next.reportSettings = {...run.reportSettings};
     const prepIdx = run.preparingTurnId ? t.turns.findIndex(x => x.id === run.preparingTurnId) : -1;
     if (prepIdx >= 0) t.turns.splice(prepIdx, 0, next); else t.turns.push(next);
     Object.assign(run, { turnId: next.id, prompted: next.id, partialText: false, blocks: new Map(), mainDone: false, steersAfterTool: new Set() });
@@ -415,13 +460,24 @@ class Engine extends EventEmitter {
   }
   // Everything that decides how the CLI starts. A pre-started CLI is only used for a
   // message whose key matches the one it was started with.
-  runKey(t, extensionKey, { model, mode, effort }) { return JSON.stringify([t.cwd, model, mode, effort, extensionKey, this.instructionsOf(t), this.cliPath, this.providerOptions(t)?.key || '']); }
-  newRun(t, extensionKey, { model, mode, effort }) {
-    return { input: new InputQueue(), abort: new AbortController(), extensionKey, instructions: JSON.stringify(this.instructionsOf(t)), providerKey: this.providerOptions(t)?.key || '', model, mode, effort, turnId: null, finished: false, sessionId: '', seen: new Set(), blocks: new Map() };
+  runKey(t, extensionKey, { model, mode, effort }, provider) { return JSON.stringify([t.cwd, model, mode, effort, extensionKey, this.instructionsOf(t), this.cliPath, provider?.key || '']); }
+  newRun(t, extensionKey, { model, mode, effort }, provider) {
+    return { input: new InputQueue(), abort: new AbortController(), extensionKey, instructions: JSON.stringify(this.instructionsOf(t)), providerKey: provider?.key || '', model, mode, effort, turnId: null, finished: false, sessionId: '', seen: new Set(), blocks: new Map() };
   }
-  runOptions(t, run, extensionOptions, { model, mode, effort }) {
-    const provider = this.providerOptions(t);
+  runOptions(t, run, extensionOptions, { model, mode, effort }, provider) {
     const env = { ...this.env, ...(provider?.env || {}) }; delete env.CLAUDECODE; delete env.ELECTRON_RUN_AS_NODE;
+    run.reportSecrets = Object.entries(env).filter(([name])=>/(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL)/i.test(name))
+      .map(([,value])=>value).filter(value=>typeof value==='string' && value.length>=4);
+    const instructions = this.instructionsOf(t);
+    const config = provider?.diagnosticProvider;
+    run.reportSettings = {
+      model, effort, mode, permissionMode:mode,
+      provider:config ? {format:config.format,name:redactDiagnostic(config.name,{secrets:run.reportSecrets,limit:160})} : {format:'claude-code'},
+      systemProxy:provider?.diagnosticProxy ?? false,
+      customPrompt:{global:Boolean(instructions.global),project:Boolean(instructions.project)},
+      skills:Array.isArray(extensionOptions.skills)?extensionOptions.skills.slice(0,40).map(name=>redactDiagnostic(name,{limit:100})):extensionOptions.skills,
+      agentProgress:this.store.state.settings?.agentProgress === true
+    };
     // Each conversation owns a live CLI process; app history is persisted separately.
     // No temporary HOME, shared resume ID, or provider credentials in renderer state.
     // A custom provider goes in the flag settings too, which outrank ~/.claude/settings.json.
@@ -435,11 +491,16 @@ class Engine extends EventEmitter {
       ...(this.store.state.settings?.agentProgress === true ? { agentProgressSummaries: true } : {}),
       permissionMode: mode, settingSources: ['user', 'project', 'local'],
       allowDangerouslySkipPermissions: mode === 'bypassPermissions',
-      systemPrompt: { type: 'preset', preset: 'claude_code', append: '你在 Claude Desk 本地桌面客户端中工作。默认用中文与用户交流。简明汇报进度；只有实际完成工具操作后才能声称完成。' + FORMAT_PROMPT + (this.deskServer ? DESK_PROMPT : '') + instructionsPrompt(this.instructionsOf(t)) },
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: '你在 Claude Desk 本地桌面客户端中工作。默认用中文与用户交流。简明汇报进度；只有实际完成工具操作后才能声称完成。' + FORMAT_PROMPT + (this.deskServer ? DESK_PROMPT : '') + instructionsPrompt(instructions) },
       // Sub-agents send their text and thinking too, so the 子智能体 step shows what they wrote.
       includePartialMessages: true, forwardSubagentText: true, persistSession: false, abortController: run.abort,
       canUseTool: (name, args, ctx) => this.requestApproval(t, run, name, args, ctx),
-      stderr: text => { run.stderr = (run.stderr || '').concat(text).slice(-8000); this.emit('diagnostic', { threadId: t.id, message: text.slice(-1500) }); }
+      stderr: text => {
+        run.stderr = (run.stderr || '').concat(text).slice(-10000);
+        const stderr = redactDiagnostic(run.stderr,{secrets:run.reportSecrets,limit:8000,tail:true});
+        this.emit('trace','cli_stderr',{threadId:t.id,text:stderr});
+        this.emit('diagnostic',{threadId:t.id,message:redactDiagnostic(text,{secrets:run.reportSecrets,tail:true})});
+      }
     };
   }
   // Starts the CLI of an idle conversation before its next message (when it is opened
@@ -453,12 +514,22 @@ class Engine extends EventEmitter {
       mode: ['default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'].includes(choice.mode) ? choice.mode : t.mode,
       effort: ['low', 'medium', 'high', 'xhigh', 'max'].includes(choice.effort) ? choice.effort : t.effort || 'high'
     };
-    const extensionOptions = this.sessionOptions(t), extensionKey = JSON.stringify(extensionOptions), key = this.runKey(t, extensionKey, settings);
+    const provider = this.providerOptions(t);
+    if (provider?.then) return provider.then(value => {
+      if (this.closing || this.runs.has(id) || this.deleting.has(id) || ACTIVE.has(t.status) || !this.store.state.threads.includes(t)) return false;
+      return this.prepareWarm(t, settings, value);
+    }, () => false);
+    return this.prepareWarm(t, settings, provider);
+  }
+  prepareWarm(t, settings, provider) {
+    const { id } = t;
+    settings = {...settings,model:this.modelForRun(settings.model,provider)};
+    const extensionOptions = this.sessionOptions(t), extensionKey = JSON.stringify(extensionOptions), key = this.runKey(t, extensionKey, settings, provider);
     const existing = this.warm.get(id);
     if (existing?.key === key) { this.keepWarm(id, existing); return true; }
     this.dropWarm(id);
     while (this.warm.size >= 2) this.dropWarm([...this.warm.entries()].sort((a, b) => a[1].at - b[1].at)[0][0]);
-    const run = this.newRun(t, extensionKey, settings), options = this.runOptions(t, run, extensionOptions, settings);
+    const run = this.newRun(t, extensionKey, settings, provider), options = this.runOptions(t, run, extensionOptions, settings, provider);
     const entry = { key, run, at: Date.now(), ready: Promise.resolve().then(() => this.startup({ options })).catch(() => null) };
     this.warm.set(id, entry); this.keepWarm(id, entry); return true;
   }
@@ -472,21 +543,20 @@ class Engine extends EventEmitter {
     if (entry.key !== key) { this.dropWarm(id); return null; }
     this.warm.delete(id); clearTimeout(entry.timer); return entry;
   }
-  startRun(t,extensionOptions={},extensionKey=JSON.stringify(extensionOptions)) {
-    const settings = { model: t.model, mode: t.mode, effort: t.effort };
-    const warm = this.takeWarm(t.id, this.runKey(t, extensionKey, settings));
-    const run = warm?.run || this.newRun(t, extensionKey, settings), input = run.input;
+  startRun(t,extensionOptions,extensionKey,provider,settings) {
+    const warm = this.takeWarm(t.id, this.runKey(t, extensionKey, settings, provider));
+    const run = warm?.run || this.newRun(t, extensionKey, settings, provider), input = run.input;
     this.runs.set(t.id, run);
-    const options = warm ? null : this.runOptions(t, run, extensionOptions, settings);
+    const options = warm ? null : this.runOptions(t, run, extensionOptions, settings, provider);
     run.warm = Boolean(warm);
     run.task = (async () => {
       try {
         const spare = warm && await warm.ready;
-        run.query = spare ? spare.query(input) : this.query({ prompt: input, options: options || this.runOptions(t, run, extensionOptions, settings) });
+        run.query = spare ? spare.query(input) : this.query({ prompt: input, options: options || this.runOptions(t, run, extensionOptions, settings, provider) });
         for await (const msg of run.query) { if (this.runs.get(t.id) !== run) break; this.process(t, run, msg); }
         if (this.runs.get(t.id) === run && ACTIVE.has(t.status)) this.fail(t, 'Claude 进程在返回完整结果之前结束。请重试。');
       } catch (e) {
-        if (this.runs.get(t.id) === run && !run.stopping && !this.closing) this.fail(t, this.redact(e.message || String(e)));
+        if (this.runs.get(t.id) === run && !run.stopping && !this.closing) this.fail(t, e?.message || String(e),run,e?.stack);
       } finally {
         run.finished = true; input.close();
         for (const [id, p] of this.pending) if (p.threadId === t.id && p.run === run) { p.resolve({ behavior: 'deny', message: '会话已结束' }); this.pending.delete(id); }
@@ -500,17 +570,27 @@ class Engine extends EventEmitter {
     return run;
   }
   redact(text) { return String(text).replace(/(?:sk-ant-|sk-)[A-Za-z0-9_-]{12,}/g, '[已隐藏密钥]').replace(/(Bearer\s+)\S+/gi, '$1[已隐藏]'); }
-  fail(t, message) {
-    t.error = message; t.finishedAt = Date.now(); const turn = t.turns.at(-1); this.requeueSteers(t, turn);
-    if (turn) { turn.status = 'error'; turn.error = message; turn.finishedAt = Date.now(); for (const tool of turn.tools) if (['running', 'approval'].includes(tool.status)) tool.status = 'error'; }
-    this.setStatus(t, 'error', message);
+  fail(t, message, run=this.runs.get(t.id), stack) {
+    const turn=t.turns.find(item=>item.id===run?.turnId) || t.turns.at(-1);
+    const secrets=run?.reportSecrets;
+    this.emit('trace','cli_failure',{threadId:t.id,text:redactDiagnostic(stack||message,{secrets}),
+      stderr:redactDiagnostic(run?.stderr,{secrets,limit:8000,tail:true})});
+    const clean = redactDiagnostic(message,{secrets,limit:8000});
+    t.error = clean; t.finishedAt = Date.now(); this.requeueSteers(t, turn);
+    if (turn) {
+      turn.status = 'error'; turn.error = clean; turn.finishedAt = t.finishedAt;
+      if (t.contextUsage) turn.reportContext = {...t.contextUsage};
+      for (const tool of turn.tools) if (['running', 'approval'].includes(tool.status)) tool.status = 'error';
+    }
+    this.setStatus(t, 'error', clean);
   }
   stopUnexecutedToolText(t, turn) {
     if (!hasUnexecutedToolText(turn)) return false;
     turn.toolProtocolAborted = true;
+    const run=this.runs.get(t.id);
     // closeRun aborts and detaches the CLI synchronously before waiting for exit.
     this.closeRun(t.id).catch(e => this.emit('diagnostic', { threadId: t.id, message: this.redact(e.message) }));
-    this.fail(t, '工具调用异常，已中止：回复中出现了工具调用文本，但没有对应的工具执行记录。请检查模型或服务商的工具调用支持。');
+    this.fail(t, '工具调用异常，已中止：回复中出现了工具调用文本，但没有对应的工具执行记录。请检查模型或服务商的工具调用支持。',run);
     this.store.save();
     return true;
   }
@@ -526,19 +606,25 @@ class Engine extends EventEmitter {
     const inflight = (run.contextPromises ||= new Map());
     if (inflight.has(mode)) return inflight.get(mode);
     const timeoutMs = mode === 'full' ? 30000 : 10000;
+    const observed = t.contextUsage, turnId = run.turnId;
     const task = (async () => {
       let timer;
       const usage = await Promise.race([
         run.query.getContextUsage({ detail: mode }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(Error('读取上下文明细超时')), timeoutMs); timer.unref?.(); })
       ]).finally(() => clearTimeout(timer));
-      const window = usage.rawMaxTokens || usage.maxTokens;
+      if (this.runs.get(id) !== run || run.stopping || run.finished) return null;
+      if (run.turnId !== turnId) return { status: 'starting' };
+      const window = usage.rawMaxTokens > 0 ? usage.rawMaxTokens : usage.maxTokens;
       // The part of the window the CLI keeps free for compacting; 剩余空间 leaves it out, as /context does.
       const reserved = (usage.categories || []).filter(c => ['autocompact_buffer', 'compact_buffer'].includes(c.id) && Number.isFinite(c.tokens)).reduce((sum, c) => sum + c.tokens, 0);
       const cliTotal = Number.isFinite(usage.totalTokens) && usage.totalTokens >= 0 ? usage.totalTokens : null;
       if ((Number.isFinite(window) && window > 0) || cliTotal !== null) {
         const previous = t.contextUsage || {};
-        const nextUsed = cliTotal !== null && (mode === 'full' || cliTotal > 0 || !Number.isFinite(previous.usedTokens)) ? cliTotal : previous.usedTokens;
+        // Details can arrive after a newer stream sample. Use their window without rolling the meter back.
+        const fresh = t.contextUsage === observed;
+        const hasUsed = Number.isFinite(previous.usedTokens);
+        const nextUsed = cliTotal !== null && (!hasUsed || (fresh && (mode === 'full' || cliTotal > 0))) ? cliTotal : previous.usedTokens;
         const hasWindow = Number.isFinite(window) && window > 0;
         t.contextUsage = {
           ...previous,
@@ -546,9 +632,10 @@ class Engine extends EventEmitter {
           contextWindow: hasWindow ? window : previous.contextWindow ?? null,
           ...(hasWindow ? { windowSource: 'cli' } : {}),
           ...(Array.isArray(usage.categories) ? { reservedTokens: reserved } : {}),
-          model: previous.model || usage.model || run.contextModel || t.model,
+          model: previous.model || run.contextModel || (isLongModel(run.model) ? run.model : usage.model || run.model),
           updatedAt: Date.now()
         };
+        this.traceContext(t);
         this.publish(id);
       }
       const servers = new Map(); for (const tool of usage.mcpTools || []) if (tool.isLoaded !== false) servers.set(tool.serverName, (servers.get(tool.serverName) || 0) + tool.tokens);
@@ -561,6 +648,11 @@ class Engine extends EventEmitter {
     })().finally(() => { if (inflight.get(mode) === task) inflight.delete(mode); });
     inflight.set(mode, task);
     return task;
+  }
+  traceContext(t) {
+    const usage = t.contextUsage;
+    this.emit('trace', 'context_window', {threadId:t.id, source:usage?.windowSource,
+      window:usage?.contextWindow, modelWindow:usage?.modelContextWindow, usedTokens:usage?.usedTokens});
   }
   recordContext(t, run, usage, model, { messageId = '', merge = false } = {}) {
     // The CLI's own messages (API errors, interruptions) carry zero usage under model <synthetic>.
@@ -589,16 +681,18 @@ class Engine extends EventEmitter {
     }
     run.responseUsage = effective;
     if (messageId) run.responseMessageId = messageId;
-    run.contextModel = model || run.contextModel || t.model;
+    const reported = model || run.contextModel || run.model;
+    run.contextModel = isLongModel(run.model) && baseModel(run.model) === baseModel(reported) ? run.model : reported;
     const usedTokens = fields.reduce((sum, key) => sum + (Number.isFinite(effective[key]) ? effective[key] : 0), 0);
     // Ignore all-zero placeholder usage (e.g. OpenAI-compatible message_start) so we do not wipe prior context.
     if (usedTokens === 0) return;
     const previous = t.contextUsage;
-    const sameModel = previous?.model === run.contextModel;
+    const sameModel = Boolean(previous?.model && normalizeModel(previous.model) === normalizeModel(run.contextModel));
     t.contextUsage = {
       usedTokens,
       contextWindow: sameModel ? previous.contextWindow : null,
       ...(sameModel && previous?.windowSource ? { windowSource: previous.windowSource } : {}),
+      ...(sameModel && Number.isFinite(previous?.modelContextWindow) ? { modelContextWindow: previous.modelContextWindow } : {}),
       ...(sameModel && Number.isFinite(previous?.reservedTokens) ? { reservedTokens: previous.reservedTokens } : {}),
       model: run.contextModel,
       updatedAt: Date.now()
@@ -644,23 +738,61 @@ class Engine extends EventEmitter {
       return;
     }
     let turn = t.turns.find(x => x.id === run.turnId); if (!turn) return;
-    if (msg.type === 'system' && msg.subtype === 'init') { run.sessionId = msg.session_id; this.setStatus(t, 'waiting', '请求已发出，等待模型响应'); return; }
+    if (msg.type === 'system' && msg.subtype === 'init') {
+      run.sessionId = msg.session_id;
+      const clean=value=>redactDiagnostic(value,{secrets:run.reportSecrets,limit:100});
+      if(run.reportSettings) Object.assign(run.reportSettings,{
+        cliVersion:clean(msg.claude_code_version), permissionMode:clean(msg.permissionMode || run.mode),
+        loadedSkills:Array.isArray(msg.skills)?msg.skills.slice(0,40).map(clean):undefined,
+        plugins:Array.isArray(msg.plugins)?msg.plugins.slice(0,40).map(p=>({name:clean(p.name),version:clean(p.version)})):undefined,
+        mcp:Array.isArray(msg.mcp_servers)?msg.mcp_servers.slice(0,40).map(s=>({name:clean(s.name),status:clean(s.status)})):undefined
+      });
+      turn.reportSettings = {...run.reportSettings};
+      this.setStatus(t, 'waiting', '请求已发出，等待模型响应'); return;
+    }
     if (msg.type === 'system' && msg.subtype === 'api_retry') {
+      if (run.streamAttempt?.turnId === turn.id) run.streamAttempt.retry = true;
+      this.emit('diagnostic', {threadId:t.id, source:'api_retry', code:msg.error, status:msg.error_status, attempt:msg.attempt});
+      this.emit('trace','cli_retry',{threadId:t.id,messageId:run.responseMessageId,attempt:msg.attempt,status:msg.error_status,reason:msg.error});
       if (!run.mainDone && t.status !== 'approval') { this.setStatus(t, 'waiting', retryDetail(msg)); t.retry = { attempt: msg.attempt || 1, max: msg.max_retries || 0 }; this.publish(t.id); }
       return;
     }
     if (msg.type === 'stream_event') {
       const e = msg.event;
       if(msg.parent_tool_use_id==null){
-        if(e.type==='message_start'){turn.requests=(turn.requests||0)+1;run.responseUsage=null;run.responseMessageId=e.message?.id||'';this.recordContext(t,run,e.message?.usage,e.message?.model,{messageId:run.responseMessageId});}
+        if (e.type === 'message_start') {
+          // A normal request after a tool call keeps the earlier output. Only a retry replaces it.
+          const replaced = discardRetriedOutput(turn, run, e.message?.id);
+          run.streamAttempt = null;
+          run.partialText = false;
+          run.blocks.clear();
+          turn.requests = (turn.requests || 0) + 1;
+          run.responseUsage = null;
+          run.responseMessageId = e.message?.id || '';
+          run.responseStopReason = '';
+          this.emit('trace','cli_request',{threadId:t.id,messageId:run.responseMessageId,requests:turn.requests,discarded:replaced});
+          this.recordContext(t, run, e.message?.usage, e.message?.model, {messageId: run.responseMessageId});
+          if (replaced) this.publish(t.id);
+        }
+        if (e.type === 'message_delta' && e.delta?.stop_reason) {
+          run.responseStopReason = e.delta.stop_reason;
+          if (!run.streamAttempt?.retry) run.streamAttempt = null;
+        }
+        if (e.type === 'message_stop') {
+          if (run.streamAttempt) run.streamAttempt.ended = true;
+          this.emit('trace','cli_response_end',{threadId:t.id,messageId:run.responseMessageId,
+            hasFinishReason:Boolean(run.responseStopReason),reason:run.responseStopReason});
+        }
         if(e.type==='message_delta'&&e.usage)this.recordContext(t,run,e.usage,run.contextModel,{messageId:run.responseMessageId,merge:Boolean(run.responseUsage)});
       }
       if (e.type === 'content_block_start') {
         run.blocks.set(e.index, e.content_block?.type);
+        if (['text', 'thinking'].includes(e.content_block?.type)) trackStreamAttempt(turn, run);
         if (e.content_block?.type === 'thinking') { addItem(turn, 'thinking'); this.setStatus(t, 'thinking', '模型正在思考'); }
         else if (e.content_block?.type === 'text') { addItem(turn, 'text'); this.setStatus(t, 'generating', '正在生成回复'); }
       }
       if (e.type === 'content_block_delta') {
+        if (['text_delta', 'thinking_delta'].includes(e.delta.type)) trackStreamAttempt(turn, run);
         if (e.delta.type === 'text_delta') {
           if (e.delta.text && turn.answer && turn.items?.at(-1)?.type === 'text' && turn.items.at(-1).text === '' && !turn.answer.endsWith('\n\n')) {
             turn.answer += turn.answer.endsWith('\n') ? '\n' : '\n\n';
@@ -682,6 +814,9 @@ class Engine extends EventEmitter {
         this.recordContext(t,run,msg.message?.usage,msg.message?.model,{messageId:msgId,merge:sameMsg});
       }
       if (run.seen.has(msg.uuid)) return; if (msg.uuid) run.seen.add(msg.uuid);
+      if (msg.parent_tool_use_id == null && !msg.error && msg.message?.model !== '<synthetic>' && discardRetriedOutput(turn, run, msg.message?.id)) {
+        this.emit('trace','cli_replaced_output',{threadId:t.id,messageId:msg.message?.id});
+      }
       const blocks = msg.message?.content || [];
       markNarration(turn.items ||= [], msg);
       const text = blocks.filter(x => x.type === 'text').map(x => x.text).join('\n');
@@ -704,7 +839,10 @@ class Engine extends EventEmitter {
         if (msg.origin?.kind === 'task-notification') run.pendingBackgroundNotice ||= { taskId: '', status: '', summary: '' };
         return;
       }
-      if (results.length && msg.parent_tool_use_id == null) for (const s of turn.steers || []) if (s.status === 'pending') (run.steersAfterTool ||= new Set()).add(s.id);
+      if (results.length && msg.parent_tool_use_id == null) {
+        run.streamAttempt = null;
+        for (const s of turn.steers || []) if (s.status === 'pending') (run.steersAfterTool ||= new Set()).add(s.id);
+      }
       for (const b of results) {
         const tool = turn.tools.find(x => x.id === b.tool_use_id);
         finishAgentTool(t,b.tool_use_id,b.is_error,this.redact(typeof b.content==='string'?b.content:JSON.stringify(b.content||'')));
@@ -723,25 +861,37 @@ class Engine extends EventEmitter {
         turn = t.turns.find(x => x.id === run.turnId); if (!turn) return;
       }
       run.mainDone=true;run.pendingBackgroundNotice=null;run.responseUsage=null;run.responseMessageId='';run.steersAfterTool?.clear();run.resultStatus=msg.is_error||msg.subtype!=='success'?'error':'done';
+      run.streamAttempt = null;
       turn.finishedAt = Date.now(); t.finishedAt = Date.now();
       const entries=Object.entries(msg.modelUsage||{});
-      const normModel=s=>String(s||'').split('/').pop().replace(/-\d{8}$/,'').toLowerCase();
-      const matchModel=target=>target&&(entries.find(([id,value])=>id===target||value.canonicalModel===target)||entries.find(([id,value])=>normModel(id)===normModel(target)||normModel(value.canonicalModel)===normModel(target)));
-      const modelUsage=matchModel(run.contextModel)||matchModel(t.model)||(entries.length===1?entries[0]:null);
-      if(t.contextUsage&&modelUsage&&Number.isFinite(modelUsage[1].contextWindow)&&modelUsage[1].contextWindow>0&&(!t.contextUsage.contextWindow||t.contextUsage.windowSource!=='cli')){
-        t.contextUsage.contextWindow=modelUsage[1].contextWindow;t.contextUsage.windowSource='model';
+      const matchModel = target => target && (
+        entries.find(([id, value]) => id === target || value.canonicalModel === target)
+        || entries.find(([id, value]) => [id, value.canonicalModel].some(name => normalizeModel(name) === normalizeModel(target)))
+        || entries.find(([id, value]) => [id, value.canonicalModel].some(name => baseModel(name) === baseModel(target)))
+      );
+      const modelUsage = matchModel(run.contextModel) || matchModel(run.model)
+        || (entries.length === 1 && !isLongModel(run.model) && !isLongModel(run.contextModel) ? entries[0] : null);
+      const modelWindow = modelUsage?.[1].contextWindow;
+      if (t.contextUsage && Number.isFinite(modelWindow) && modelWindow > 0) {
+        t.contextUsage.modelContextWindow = modelWindow;
+        if (t.contextUsage.windowSource !== 'cli') {
+          t.contextUsage.contextWindow = modelWindow;
+          t.contextUsage.windowSource = 'model';
+        }
       }
+      this.traceContext(t);
+      this.emit('trace','cli_result',{threadId:t.id,requests:turn.requests,tools:turn.tools.length,failed:run.resultStatus==='error'});
       const totalCost=Number.isFinite(msg.total_cost_usd)?msg.total_cost_usd:run.lastCost||0;
       turn.usage = { input: msg.usage?.input_tokens || 0, output: msg.usage?.output_tokens || 0, cache: msg.usage?.cache_read_input_tokens || 0, cacheWrite: msg.usage?.cache_creation_input_tokens || 0, cost: Math.max(0,totalCost-(run.lastCost||0)) };
       run.lastCost=totalCost;
       recordUsage(this.store.state,run,t,turn,msg);
-      if (msg.is_error || msg.subtype !== 'success') { this.fail(t, this.redact((msg.errors || []).join('\n') || msg.result || `运行失败：${msg.subtype}`)); }
+      if (msg.is_error || msg.subtype !== 'success') { this.fail(t, (msg.errors || []).join('\n') || msg.result || `运行失败：${msg.subtype}`,run); }
       else {
         if (!turn.answer && msg.result) { turn.answer = msg.result; addItem(turn, 'text', msg.result); }
         if (this.stopUnexecutedToolText(t, turn)) return;
         if (!turn.answer && turn.compacted) { const c = turn.compacted, text = `上下文已压缩${Number.isFinite(c.preTokens) ? `：约 ${c.preTokens.toLocaleString()}${Number.isFinite(c.postTokens) ? ` → ${c.postTokens.toLocaleString()}` : ''} tokens` : ''}`; turn.answer = text; addItem(turn, 'text', text); }
         turn.status = 'done'; this.settleSteers(t, run, turn);
-        if (!t.contextUsage?.contextWindow) this.contextDetails(t.id).catch(() => {});
+        if (!t.contextUsage?.contextWindow || !Number.isFinite(t.contextUsage.usedTokens)) this.contextDetails(t.id).catch(() => {});
         if (run.preparingTurnId || run.nextUserTurn) this.setStatus(t, 'waiting', run.preparingTurnId ? '正在记录文件快照（用于回退和撤销）' : '已发送，等待模型响应');
         else this.setStatus(t, 'done', '本轮已完成');
       }
@@ -783,7 +933,11 @@ class Engine extends EventEmitter {
     const input = answers && p.args.questions ? { ...p.args, answers } : p.args;
     const plan = p.name === 'ExitPlanMode', feedback = String(extra?.feedback || '').trim().slice(0, 4000);
     const mode = plan && allow ? (['default', 'acceptEdits'].includes(extra?.mode) ? extra.mode : 'default') : null;
-    if (mode) { t.mode = mode; p.run.mode = mode; }
+    if (mode) {
+      t.mode = mode; p.run.mode = mode;
+      if (p.run.reportSettings) p.run.reportSettings.permissionMode = mode;
+      if (turn?.reportSettings) turn.reportSettings.permissionMode = mode;
+    }
     p.resolve(allow ? { behavior: 'allow', updatedInput: input, ...(mode ? { updatedPermissions: [{ type: 'setMode', mode, destination: 'session' }] } : {}) }
       : { behavior: 'deny', message: plan ? (feedback ? `用户希望先修改计划，意见如下：\n${feedback}\n请按意见修改计划后再次提交。` : '用户希望继续修改计划，请询问需要调整的地方。') : questionsOf(p.args) ? '用户跳过了这个问题，请按你的判断继续，或换个方式说明。' : '用户拒绝了此操作，请采用其他方式或解释限制。' });
     if (!p.run.stopping) this.setStatus(t, 'tool', allow ? '已批准，继续执行' : '已拒绝，等待模型处理');

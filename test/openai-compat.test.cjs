@@ -183,6 +183,17 @@ test('StreamAdapter handles text, reasoning, parallel multi-chunk tool calls, us
   assert.equal(events2.find(e=>e.event==='message_delta').data.delta.stop_reason,'tool_use');
 });
 
+test('StreamAdapter accepts DONE without finish_reason and keeps the final usage',()=>{
+  const adapter=new StreamAdapter('gpt-5');
+  const events=parseSSE(adapter.push(sseLine({choices:[{delta:{content:'complete'}}]}))
+    +adapter.push(sseLine({choices:[],usage:{prompt_tokens:12,completion_tokens:3}}))
+    +adapter.push('data: [DONE]\n\n')+adapter.end());
+  const delta=events.find(e=>e.event==='message_delta')?.data;
+  assert.equal(delta?.delta.stop_reason,'end_turn');
+  assert.deepEqual(delta.usage,{input_tokens:12,output_tokens:3});
+  assert.equal(events.at(-1).event,'message_stop');
+});
+
 test('StreamAdapter emits error event on mid-stream error or premature disconnect without finish_reason',()=>{
   const a=new StreamAdapter('gpt-5');
   const outA=a.push(sseLine({model:'gpt-5',choices:[{delta:{content:'partial'}}]}))+a.end();
@@ -225,7 +236,7 @@ test('toAnthropicMessage and mapError convert non-streaming responses and HTTP e
 });
 
 test('OpenAICompatProxy handles messages, count_tokens, models, headers, errors and origin checks',async t=>{
-  const seen=[];let mode='stream';
+  const seen=[],trace=[];let mode='stream';
   const upstream=http.createServer(async(req,res)=>{
     if(req.url==='/v1/models'){
       seen.push({url:req.url,method:req.method,headers:req.headers});
@@ -248,7 +259,7 @@ test('OpenAICompatProxy handles messages, count_tokens, models, headers, errors 
     res.end('data: [DONE]\n\n');
   });
   const origin=await listen(upstream);
-  const proxy=new OpenAICompatProxy();await proxy.start();
+  const proxy=new OpenAICompatProxy({trace:(event,data)=>trace.push({event,...data})});await proxy.start();
   t.after(()=>{proxy.close();upstream.closeAllConnections();upstream.close();});
   const base=proxy.urlFor(origin+'/v1','k1');
 
@@ -268,6 +279,12 @@ test('OpenAICompatProxy handles messages, count_tokens, models, headers, errors 
   assert.equal(streamRes.status,200);
   const events=parseSSE(await streamRes.text());
   assert.equal(events.filter(e=>e.event==='content_block_delta').map(e=>e.data.delta.text).join(''),'hello world');
+  const end=trace.find(item=>item.event==='upstream_stream_end');
+  assert.equal(end.messageId,events.find(e=>e.event==='message_start').data.message.id);
+  assert.equal(end.done,true);
+  assert.equal(end.hasFinishReason,true);
+  assert.equal(end.lastUsage,true);
+  assert.doesNotMatch(JSON.stringify(trace),/hello world|Bearer|sk-test/);
   assert.equal(seen[1].url,'/v1/chat/completions');
   assert.equal(seen[1].headers.authorization,'Bearer sk-test');
   assert.equal(seen[1].headers['x-api-key'],undefined);

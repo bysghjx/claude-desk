@@ -22,6 +22,7 @@ import { createRewind } from './views/rewind.mjs';
 import { createTerminalPanel } from './views/terminal.mjs';
 import { createPalette } from './views/palette.mjs';
 import { createProviders } from './views/providers.mjs';
+import { createBugReport } from './views/bug-report.mjs';
 
 const desk = window.desk;
 const api = (name, ...args) => desk.invoke(name, ...args);
@@ -50,6 +51,12 @@ const env = createEnv({ store, api, toast });
 const providers = createProviders({ store, api, toast, confirm, env, composer });
 document.querySelector('[data-settings-tab="providers"]').addEventListener('click', providers.render);
 createChrome({ store, actions, api, toast, manager, composer, sidebar, instructions, updates, env });
+createBugReport({ store, api, toast });
+function reportRendererError(value) {
+  api('bug-report:renderer-error',store.selected,String(value ?? '未知异常')).catch(()=>{});
+}
+window.addEventListener('error',event=>reportRendererError(event.error?.stack || event.message));
+window.addEventListener('unhandledrejection',event=>reportRendererError(event.reason?.stack || event.reason));
 
 store.on('composer', () => inspector.renderPanel());
 // The CLI of an idle conversation starts while you look at it or type, so the next
@@ -86,7 +93,8 @@ setInterval(() => { conversation.tick(); status.tick(); inspector.tick(); }, 100
 (async () => {
   const state = await api('state');
   store.load(state);
-  $('.version').textContent = 'v' + state.version;
+  $('.version').textContent = 'v' + state.version + (state.testBuild ? ' 测试版' : '');
+  if (state.testBuild) document.title = 'Claude Desk 测试版';
   env.showProvider(state.provider); providers.render();
   store.panelTab = state.ui?.panelTab === 'files' ? 'files' : 'changes';
   actions.selectThread(null);
